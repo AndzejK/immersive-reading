@@ -1,0 +1,23 @@
+name: immersive_reading
+description: A local audio reader with a synchronized, karaoke-style transcript.
+publish_to: 'none'
+version: 0.1.0+1
+
+environment:
+  sdk: '>=3.4.0 <4.0.0'
+
+dependencies:
+  android_file_picker: ^2.2.2
+  flutter:
+    sdk: flutter
+  file_picker: ^13.4.1
+  path_provider: ^2.1.6
+  video_player: ^2.14.1
+
+dev_dependencies:
+  flutter_test:
+    sdk: flutter
+  flutter_lints: ^5.0.0
+
+flutter:
+  uses-material-design: true
