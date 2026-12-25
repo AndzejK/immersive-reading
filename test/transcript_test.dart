@@ -1,7 +1,39 @@
+import 'dart:async';
+
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immersive_reading/main.dart';
 
 void main() {
+  test('a late clock reply cannot overwrite or unlock a later seek', () async {
+    final reads = PlaybackPositionReads();
+    final old = Completer<Duration?>();
+    final fresh = Completer<Duration?>();
+    final before = reads.read(() => old.future);
+    reads.invalidate();
+    final after = reads.read(() => fresh.future);
+    old.complete(const Duration(seconds: 100));
+    expect(await before, isNull);
+    expect(await reads.read(() async => Duration.zero), isNull);
+    fresh.complete(const Duration(seconds: 90));
+    expect(await after, const Duration(seconds: 90));
+    expect(await reads.read(() async => const Duration(seconds: 91)),
+        const Duration(seconds: 91));
+  });
+
+  test('restart accepts elapsed media time but detects late jumps', () {
+    const start = Duration(seconds: 90);
+    const elapsed = Duration(milliseconds: 100);
+    expect(positionAfterRestartMatches(start, start + elapsed * 2, elapsed, 2),
+        isTrue);
+    expect(positionAfterRestartMatches(start, start, elapsed, 0.75), isTrue);
+    for (final shift in [-10, -1, 1, 10]) {
+      expect(
+          positionAfterRestartMatches(
+              start, start + Duration(seconds: shift), elapsed, 1),
+          isFalse);
+    }
+  });
+
   const middle = TranscriptCue(
     startMs: 120000,
     endMs: 120230,

@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immersive_reading/main.dart';
 
@@ -14,6 +15,90 @@ void main() {
     await tester.tap(find.text('Open'));
     await tester.pumpAndSettle();
   }
+
+  testWidgets('copy the current custom color and cancel without editing',
+      (tester) async {
+    String? copied;
+    String? saved;
+    tester.binding.defaultBinaryMessenger
+        .setMockMethodCallHandler(SystemChannels.platform, (call) async {
+      if (call.method == 'Clipboard.setData') copied = call.arguments['text'];
+      return null;
+    });
+    await open(
+        tester,
+        (context) =>
+            showColorPalette(context, '#12AB34', (value) => saved = value));
+    expect(find.text('#12AB34'), findsOneWidget);
+    await tester.tap(find.byTooltip('Copy color code'));
+    await tester.pumpAndSettle();
+    expect(copied, '#12AB34');
+    await tester.tap(find.text('Edit custom color'));
+    await tester.pumpAndSettle();
+    await tester.showKeyboard(find.byType(TextField));
+    final editor = tester.state<EditableTextState>(find.byType(EditableText));
+    editor.selectAll(SelectionChangedCause.toolbar);
+    await tester.pump();
+    copied = null;
+    editor.copySelection(SelectionChangedCause.toolbar);
+    await tester.pump();
+    expect(copied, '#12AB34');
+    await tester.tap(find.text('Cancel'));
+    await tester.pumpAndSettle();
+    expect(saved, isNull);
+    expect(tester.takeException(), isNull);
+  });
+
+  testWidgets('fix invalid custom input and save the normalized color',
+      (tester) async {
+    String? saved;
+    await open(
+        tester,
+        (context) =>
+            showColorPalette(context, '#FFFFFF', (value) => saved = value));
+    await tester.tap(find.text('Edit custom color'));
+    await tester.pumpAndSettle();
+    await tester.enterText(find.byType(TextField), '#xyz');
+    await tester.tap(find.text('Use this color'));
+    await tester.pumpAndSettle();
+    expect(saved, isNull);
+    expect(find.textContaining('Enter a 6-digit'), findsOneWidget);
+    await tester.enterText(find.byType(TextField), ' #abcdef ');
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Enter a 6-digit'), findsNothing);
+    await tester.tap(find.text('Use this color'));
+    await tester.pumpAndSettle();
+    expect(saved, '#ABCDEF');
+  });
+
+  testWidgets('preset selection and slider edits use the same color format',
+      (tester) async {
+    String saved = '#FFFFFF';
+    await open(
+        tester,
+        (context) =>
+            showColorPalette(context, saved, (value) => saved = value));
+    await tester.tap(find.byTooltip('#FF5252'));
+    await tester.pumpAndSettle();
+    expect(saved, '#FF5252');
+    await tester.tap(find.text('Open'));
+    await tester.pumpAndSettle();
+    expect(find.text(saved), findsOneWidget);
+    await tester.tap(find.text('Edit custom color'));
+    await tester.pumpAndSettle();
+    for (final slider
+        in find.byType(Slider).evaluate().map((e) => e.widget as Slider)) {
+      slider.onChanged!(slider.max / 2);
+    }
+    await tester.pumpAndSettle();
+    final hex =
+        tester.widget<TextField>(find.byType(TextField)).controller!.text;
+    expect(hex, matches(r'^#[A-F0-9]{6}$'));
+    expect(hex, isNot(saved));
+    await tester.tap(find.text('Use this color'));
+    await tester.pumpAndSettle();
+    expect(saved, hex);
+  });
 
   for (final draft in ['original', '', 'edited']) {
     testWidgets('Cancel discards "$draft" without validation', (tester) async {
@@ -134,5 +219,105 @@ void main() {
       expect(visible, isTrue);
       expect(find.byKey(entry.value).hitTestable(), findsOneWidget);
     }
+  });
+
+  test('remaining percentage rounds up until the current chapter ends', () {
+    const length = Duration(seconds: 200);
+    expect(remainingPercent(Duration.zero, length), 100);
+    expect(remainingPercent(const Duration(seconds: 150), length), 25);
+    expect(remainingPercent(const Duration(seconds: 199), length), 1);
+    expect(remainingPercent(length, length), 0);
+    expect(remainingPercent(length, Duration.zero), 0);
+    expect(remainingPercent(length, const Duration(seconds: 400)), 50);
+  });
+
+  testWidgets('a newer follow request supersedes a distant jump',
+      (tester) async {
+    final lines =
+        List.generate(400, (i) => TranscriptLine(index: i, text: 'line $i'));
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: ListView.builder(
+      controller: controller,
+      itemCount: lines.length,
+      itemBuilder: (_, i) => SizedBox(
+          key: GlobalObjectKey(lines[i]),
+          height: i < 80 ? 180 : 50,
+          child: Text(lines[i].text)),
+    )));
+    var current = 380;
+    Future<bool> follow(int index) => revealTranscriptWord(
+        controller, lines, index, GlobalObjectKey(lines[index]),
+        isCurrent: () => current == index);
+    final first = follow(current);
+    await tester.pump();
+    current = 125;
+    final second = follow(current);
+    await tester.pumpAndSettle();
+    expect(await first, isFalse);
+    expect(await second, isTrue);
+    expect(find.text('line 125').hitTestable(), findsOneWidget);
+  });
+
+  testWidgets('follow reveals the spoken word inside an oversized line',
+      (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final lines = [TranscriptLine(index: 0, text: 'long passage')];
+    final row = GlobalObjectKey(lines.first);
+    final word = GlobalKey();
+    await tester.pumpWidget(MaterialApp(
+        home: ListView(
+      controller: controller,
+      children: [
+        SizedBox(
+            key: row,
+            height: 1800,
+            child: Align(
+                alignment: Alignment.bottomLeft,
+                child: Text('spoken', key: word))),
+      ],
+    )));
+    final jump =
+        revealTranscriptWord(controller, lines, 0, row, spokenWordKey: word);
+    await tester.pumpAndSettle();
+    expect(await jump, isTrue);
+    expect(find.byKey(word).hitTestable(), findsOneWidget);
+  });
+
+  test('ten second skips reverse in media time and clamp at both ends', () {
+    const duration = Duration(seconds: 70);
+    const start = Duration(milliseconds: 45123);
+    final back = skipTarget(start, duration, -10);
+    expect(back, const Duration(milliseconds: 35123));
+    expect(skipTarget(back, duration, 10), start);
+    expect(
+        skipTarget(const Duration(seconds: 3), duration, -10), Duration.zero);
+    expect(skipTarget(const Duration(seconds: 65), duration, 10), duration);
+  });
+
+  testWidgets('compact timing advances and delays by 30 ms and clamps',
+      (tester) async {
+    var offset = 9985;
+    await tester.pumpWidget(MaterialApp(
+        home: Scaffold(
+            body: StatefulBuilder(
+      builder: (context, update) => CompactTimingControl(
+          offsetMs: offset, onChanged: (value) => update(() => offset = value)),
+    ))));
+    Future<void> tap(String tooltip) async {
+      await tester.tap(find.byTooltip(tooltip));
+      await tester.pump();
+    }
+
+    await tap('Advance highlight by 30 ms');
+    expect(offset, 10000);
+    await tap('Delay highlight by 30 ms');
+    expect(offset, 9970);
+    await tap('Delay highlight by 30 ms');
+    expect(offset, 9940);
+    await tap('Advance highlight by 30 ms');
+    expect(offset, 9970);
   });
 }

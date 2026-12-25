@@ -53,25 +53,6 @@ class _ReaderScreenState extends State<ReaderScreen>
       MethodChannel('immersive_reading/screen_awake');
   static const _bookFilesChannel =
       MethodChannel('immersive_reading/book_files');
-  static const _readingPalette = <String>[
-    '#FFFFFF',
-    '#E0E0E0',
-    '#9E9E9E',
-    '#000000',
-    '#FF5252',
-    '#FF9800',
-    '#FFEB3B',
-    '#8BC34A',
-    '#00E676',
-    '#00BCD4',
-    '#2196F3',
-    '#3F51B5',
-    '#9C27B0',
-    '#E91E63',
-    '#795548',
-    '#B94F00',
-  ];
-
   final List<TranscriptCue> _cues = [];
   final List<TranscriptLine> _lines = [];
   final Map<int, Map<int, TranscriptCue>> _wordCuesByLine = {};
@@ -79,6 +60,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   final List<WordBookmark> _wordBookmarks = [];
   final ScrollController _transcriptScrollController = ScrollController();
   final GlobalKey _focusWordKey = GlobalKey();
+  final GlobalKey _spokenWordKey = GlobalKey();
   TranscriptCue? _focusWord;
   bool _seekingPassage = false;
   VideoPlayerController? _player;
@@ -87,6 +69,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   final WhisperTranscriptionService _transcriber =
       WhisperTranscriptionService();
   Timer? _positionTimer;
+  final _positionReads = PlaybackPositionReads();
   Timer? _bookAutosaveTimer;
   Duration _position = Duration.zero;
   Duration _duration = Duration.zero;
@@ -107,6 +90,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   String _futureLineColor = '#000000';
   bool _keepReadLinesHighlighted = false;
   bool _matchTranscriptLineSizes = false;
+  bool _justifyText = false;
   bool _hideSpokenWords = false;
   bool _keepAudioPlayingInBackground = false;
   bool _wasPlayingBeforeBackground = false;
@@ -152,6 +136,7 @@ class _ReaderScreenState extends State<ReaderScreen>
             state == AppLifecycleState.hidden) &&
         !_backgroundTransitionHandled) {
       _backgroundTransitionHandled = true;
+      _positionReads.invalidate();
       final player = _player;
       _wasPlayingBeforeBackground = player?.value.isPlaying ?? false;
       if (!_keepAudioPlayingInBackground && _wasPlayingBeforeBackground) {
@@ -164,6 +149,15 @@ class _ReaderScreenState extends State<ReaderScreen>
       if (!_keepAudioPlayingInBackground && shouldResume) {
         unawaited(_player?.play());
       }
+      if (_keepAudioPlayingInBackground && shouldResume) {
+        final value = _player?.value;
+        if (value != null && !value.isPlaying && !value.isCompleted) {
+          _showError(value.hasError
+              ? 'Background playback failed. Try reopening the audio file.'
+              : 'Background playback was interrupted. Press Play to continue.');
+        }
+      }
+      unawaited(_refreshPosition(force: true));
     }
   }
 
@@ -729,6 +723,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _lineIndex = 0;
       _error = null;
     });
+    if (_positionTimer?.isActive == true) _startPositionUpdates();
     _syncToPosition(_position);
     _scrollToActiveLine();
   }
@@ -1024,25 +1019,26 @@ class _ReaderScreenState extends State<ReaderScreen>
       final keepReadHighlighted = preferences['keepReadLinesHighlighted'];
       final currentLineFontSize = preferences['currentLineFontSize'];
       final matchTranscriptLineSizes = preferences['matchTranscriptLineSizes'];
+      final justifyText = preferences['justifyText'];
       final hideSpokenWords = preferences['hideSpokenWords'];
       final keepAudioPlayingInBackground =
           preferences['keepAudioPlayingInBackground'];
       if (!mounted) return;
       setState(() {
         if (background is String && _validateColorHex(background) == null) {
-          _backgroundColor = background;
+          _backgroundColor = background.trim().toUpperCase();
         }
         if (previous is String && _validateColorHex(previous) == null) {
-          _previousLineColor = previous;
+          _previousLineColor = previous.trim().toUpperCase();
         }
         if (current is String && _validateColorHex(current) == null) {
-          _currentLineColor = current;
+          _currentLineColor = current.trim().toUpperCase();
         }
         if (future is String && _validateColorHex(future) == null) {
-          _futureLineColor = future;
+          _futureLineColor = future.trim().toUpperCase();
         }
         if (highlight is String && _validateColorHex(highlight) == null) {
-          _highlightColor = highlight;
+          _highlightColor = highlight.trim().toUpperCase();
         }
         if (syncOffset is int) {
           _transcriptSyncOffsetMs = syncOffset.clamp(-10000, 10000);
@@ -1054,6 +1050,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           _currentLineFontSize =
               currentLineFontSize.toDouble().clamp(20, 48).toDouble();
         }
+        if (justifyText is bool) _justifyText = justifyText;
         if (matchTranscriptLineSizes is bool) {
           _matchTranscriptLineSizes = matchTranscriptLineSizes;
         }
@@ -1081,13 +1078,15 @@ class _ReaderScreenState extends State<ReaderScreen>
           'keepReadLinesHighlighted': _keepReadLinesHighlighted,
           'currentLineFontSize': _currentLineFontSize,
           'matchTranscriptLineSizes': _matchTranscriptLineSizes,
+          'justifyText': _justifyText,
           'hideSpokenWords': _hideSpokenWords,
           'keepAudioPlayingInBackground': _keepAudioPlayingInBackground,
         }),
         flush: true,
       );
     } catch (_) {
-      // Palette changes still apply for this session if storage is unavailable.
+      _showError(
+          'Reading settings apply for this session only. Could not save them to storage.');
     }
   }
 
@@ -1109,6 +1108,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         var keepReadLinesHighlighted = _keepReadLinesHighlighted;
         var currentLineFontSize = _currentLineFontSize;
         var matchTranscriptLineSizes = _matchTranscriptLineSizes;
+        var justifyText = _justifyText;
         var hideSpokenWords = _hideSpokenWords;
         var keepAudioPlayingInBackground = _keepAudioPlayingInBackground;
         var previewMode = false;
@@ -1145,26 +1145,21 @@ class _ReaderScreenState extends State<ReaderScreen>
                                     icon: const Icon(Icons.tune),
                                   ),
                                   Expanded(
-                                    child: Slider(
-                                      min: -10000,
-                                      max: 10000,
-                                      divisions: 200,
-                                      value: syncOffsetMs.toDouble(),
-                                      label: _formatSyncOffset(syncOffsetMs),
-                                      onChanged: (value) {
-                                        final offset = value.round();
+                                    child: CompactTimingControl(
+                                      offsetMs: syncOffsetMs,
+                                      onChanged: (offset) {
                                         setDialogState(
-                                          () => syncOffsetMs = offset,
-                                        );
+                                            () => syncOffsetMs = offset);
                                         _previewTranscriptSyncOffset(offset);
                                       },
                                     ),
                                   ),
-                                  Text(_formatSyncOffset(syncOffsetMs)),
                                 ],
                               ),
                               Row(
                                 children: [
+                                  Text(_formatSyncOffset(syncOffsetMs)),
+                                  const SizedBox(width: 8),
                                   Expanded(
                                     child: Text(
                                       _syncPreviewLabel(syncOffsetMs),
@@ -1200,6 +1195,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                                             currentLineFontSize,
                                         matchTranscriptLineSizes:
                                             matchTranscriptLineSizes,
+                                        justifyText: justifyText,
                                         hideSpokenWords: hideSpokenWords,
                                         keepAudioPlayingInBackground:
                                             keepAudioPlayingInBackground,
@@ -1336,7 +1332,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   onPressed: syncOffsetMs <= -10000
                                       ? null
                                       : () {
-                                          final offset = syncOffsetMs - 5;
+                                          final offset = (syncOffsetMs - 5)
+                                              .clamp(-10000, 10000);
                                           setDialogState(
                                               () => syncOffsetMs = offset);
                                           _previewTranscriptSyncOffset(offset);
@@ -1349,7 +1346,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   onPressed: syncOffsetMs >= 10000
                                       ? null
                                       : () {
-                                          final offset = syncOffsetMs + 5;
+                                          final offset = (syncOffsetMs + 5)
+                                              .clamp(-10000, 10000);
                                           setDialogState(
                                               () => syncOffsetMs = offset);
                                           _previewTranscriptSyncOffset(offset);
@@ -1401,6 +1399,15 @@ class _ReaderScreenState extends State<ReaderScreen>
                               onChanged: (value) => setDialogState(
                                 () => matchTranscriptLineSizes = value,
                               ),
+                            ),
+                            SwitchListTile(
+                              contentPadding: EdgeInsets.zero,
+                              title: const Text('Justify wrapped lines'),
+                              subtitle: const Text(
+                                  'Space words to fill the width except on the last line.'),
+                              value: justifyText,
+                              onChanged: (value) =>
+                                  setDialogState(() => justifyText = value),
                             ),
                             SwitchListTile(
                               contentPadding: EdgeInsets.zero,
@@ -1492,6 +1499,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                                   matchTranscriptLineSizes,
                               keepReadLinesHighlighted:
                                   keepReadLinesHighlighted,
+                              justifyText: justifyText,
                               hideSpokenWords: hideSpokenWords,
                             ),
                           ],
@@ -1521,6 +1529,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                             keepReadLinesHighlighted: keepReadLinesHighlighted,
                             currentLineFontSize: currentLineFontSize,
                             matchTranscriptLineSizes: matchTranscriptLineSizes,
+                            justifyText: justifyText,
                             hideSpokenWords: hideSpokenWords,
                             keepAudioPlayingInBackground:
                                 keepAudioPlayingInBackground,
@@ -1556,6 +1565,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _keepReadLinesHighlighted = settings.keepReadLinesHighlighted;
       _currentLineFontSize = settings.currentLineFontSize;
       _matchTranscriptLineSizes = settings.matchTranscriptLineSizes;
+      _justifyText = settings.justifyText;
       _hideSpokenWords = settings.hideSpokenWords;
       _keepAudioPlayingInBackground = settings.keepAudioPlayingInBackground;
       _syncToPosition(_position);
@@ -1602,7 +1612,7 @@ class _ReaderScreenState extends State<ReaderScreen>
             InkWell(
               key: key,
               borderRadius: BorderRadius.circular(22),
-              onTap: () => _showColorPalette(context, value, onChanged),
+              onTap: () => showColorPalette(context, value, onChanged),
               child: Container(
                 width: 42,
                 height: 42,
@@ -1624,223 +1634,6 @@ class _ReaderScreenState extends State<ReaderScreen>
         ),
       );
 
-  Future<void> _showColorPalette(
-    BuildContext context,
-    String selected,
-    ValueChanged<String> onSelected,
-  ) async {
-    const createOwnColor = '__create_own_color__';
-    final color = await showDialog<String>(
-      context: context,
-      builder: (context) => AlertDialog(
-        title: const Text('Choose a color'),
-        content: Column(
-          mainAxisSize: MainAxisSize.min,
-          crossAxisAlignment: CrossAxisAlignment.stretch,
-          children: [
-            Wrap(
-              spacing: 10,
-              runSpacing: 10,
-              children: _readingPalette.map((hex) {
-                final isSelected = hex == selected;
-                return Tooltip(
-                  message: hex,
-                  child: InkWell(
-                    onTap: () => Navigator.pop(context, hex),
-                    customBorder: const CircleBorder(),
-                    child: Container(
-                      width: 42,
-                      height: 42,
-                      decoration: BoxDecoration(
-                        color: _colorFromHex(hex),
-                        shape: BoxShape.circle,
-                        border: Border.all(
-                          color: isSelected
-                              ? Colors.lightBlueAccent
-                              : Colors.white54,
-                          width: isSelected ? 4 : 1,
-                        ),
-                      ),
-                      child: isSelected
-                          ? Icon(Icons.check,
-                              color: ThemeData.estimateBrightnessForColor(
-                                          _colorFromHex(hex)) ==
-                                      Brightness.dark
-                                  ? Colors.white
-                                  : Colors.black)
-                          : null,
-                    ),
-                  ),
-                );
-              }).toList(),
-            ),
-            const SizedBox(height: 12),
-            Align(
-              alignment: Alignment.centerRight,
-              child: TextButton.icon(
-                icon: const Icon(Icons.colorize),
-                label: const Text('Create your own'),
-                onPressed: () => Navigator.pop(context, createOwnColor),
-              ),
-            ),
-          ],
-        ),
-      ),
-    );
-    if (color == createOwnColor) {
-      if (!context.mounted) return;
-      final custom = await _showCustomColorPicker(context, selected);
-      if (context.mounted && custom != null) onSelected(custom);
-    } else if (color != null && context.mounted) {
-      onSelected(color);
-    }
-  }
-
-  Future<String?> _showCustomColorPicker(
-    BuildContext context,
-    String initialHex,
-  ) async {
-    final controller = TextEditingController(text: initialHex);
-    var hsv = HSVColor.fromColor(_colorFromHex(initialHex));
-    String? validationMessage;
-
-    final result = await showDialog<String>(
-      context: context,
-      builder: (dialogContext) => StatefulBuilder(
-        builder: (context, setDialogState) {
-          void updateFromSliders(HSVColor next) {
-            hsv = next;
-            final color = next.toColor();
-            final hex =
-                '#${color.toARGB32().toRadixString(16).substring(2).toUpperCase()}';
-            controller.value = TextEditingValue(
-              text: hex,
-              selection: TextSelection.collapsed(offset: hex.length),
-            );
-            validationMessage = null;
-            setDialogState(() {});
-          }
-
-          final screenHeight = MediaQuery.sizeOf(context).height;
-          final keyboardHeight = MediaQuery.viewInsetsOf(context).bottom;
-          final availableContentHeight =
-              (screenHeight - keyboardHeight - 230).clamp(160.0, 480.0);
-
-          return AlertDialog(
-            scrollable: true,
-            insetPadding:
-                const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
-            title: const Text('Create your own color'),
-            content: SizedBox(
-              width: MediaQuery.sizeOf(context).width < 500
-                  ? MediaQuery.sizeOf(context).width - 80
-                  : 360,
-              child: ConstrainedBox(
-                constraints: BoxConstraints(maxHeight: availableContentHeight),
-                child: SingleChildScrollView(
-                  child: Column(
-                    mainAxisSize: MainAxisSize.min,
-                    crossAxisAlignment: CrossAxisAlignment.stretch,
-                    children: [
-                      Center(
-                        child: Container(
-                          width: 64,
-                          height: 64,
-                          decoration: BoxDecoration(
-                            color: hsv.toColor(),
-                            shape: BoxShape.circle,
-                            border: Border.all(color: Colors.white70, width: 2),
-                          ),
-                        ),
-                      ),
-                      const SizedBox(height: 12),
-                      Text('Hue  ${hsv.hue.round()}°'),
-                      Slider(
-                        min: 0,
-                        max: 360,
-                        divisions: 360,
-                        value: hsv.hue,
-                        onChanged: (value) =>
-                            updateFromSliders(hsv.withHue(value)),
-                      ),
-                      Text('Saturation  ${(hsv.saturation * 100).round()}%'),
-                      Slider(
-                        divisions: 100,
-                        value: hsv.saturation,
-                        onChanged: (value) =>
-                            updateFromSliders(hsv.withSaturation(value)),
-                      ),
-                      Text('Brightness  ${(hsv.value * 100).round()}%'),
-                      Slider(
-                        divisions: 100,
-                        value: hsv.value,
-                        onChanged: (value) =>
-                            updateFromSliders(hsv.withValue(value)),
-                      ),
-                      TextField(
-                        controller: controller,
-                        scrollPadding: EdgeInsets.only(
-                          bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
-                        ),
-                        decoration: InputDecoration(
-                          labelText: 'Exact color (optional)',
-                          helperText: validationMessage == null
-                              ? 'You can also enter a hex value such as #B0B0B0.'
-                              : null,
-                          errorText: validationMessage,
-                        ),
-                        onChanged: (value) {
-                          if (_validateColorHex(value) == null) {
-                            hsv = HSVColor.fromColor(_colorFromHex(value));
-                            validationMessage = null;
-                            setDialogState(() {});
-                          } else {
-                            validationMessage = null;
-                          }
-                        },
-                      ),
-                    ],
-                  ),
-                ),
-              ),
-            ),
-            actions: [
-              TextButton(
-                onPressed: () => Navigator.pop(dialogContext),
-                child: const Text('Cancel'),
-              ),
-              FilledButton(
-                onPressed: () {
-                  final hex = controller.text.trim().toUpperCase();
-                  final error = _validateColorHex(hex);
-                  if (error != null) {
-                    setDialogState(() => validationMessage = error);
-                    return;
-                  }
-                  Navigator.pop(dialogContext, hex);
-                },
-                child: const Text('Use this color'),
-              ),
-            ],
-          );
-        },
-      ),
-    );
-    controller.dispose();
-    return result;
-  }
-
-  String? _validateColorHex(String? value) {
-    if (value == null || !RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(value.trim())) {
-      return 'Enter a 6-digit color such as #B0B0B0';
-    }
-    return null;
-  }
-
-  Color _colorFromHex(String value) => Color(
-        int.parse(value.substring(1), radix: 16) | 0xFF000000,
-      );
-
   Widget _buildColorPreview({
     required String backgroundColor,
     required String previousLineColor,
@@ -1849,6 +1642,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     required String highlightColor,
     required double currentLineFontSize,
     required bool matchTranscriptLineSizes,
+    required bool justifyText,
     required bool keepReadLinesHighlighted,
     required bool hideSpokenWords,
   }) {
@@ -1877,6 +1671,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           ),
           const SizedBox(height: 4),
           RichText(
+            textAlign: justifyText ? TextAlign.justify : TextAlign.start,
             text: TextSpan(
               style: TextStyle(
                 fontSize: currentLineFontSize,
@@ -1921,32 +1716,92 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _startPositionUpdates() {
     _positionTimer?.cancel();
-    _positionTimer = Timer.periodic(const Duration(milliseconds: 100), (_) {
-      final value = _player?.value;
-      if (value == null || !mounted) return;
-      if (_isScrubbingTimeline || _seekingPassage) return;
-      if (_bookChapters.isNotEmpty) {
-        if (value.isCompleted &&
-            !value.isPlaying &&
-            value.position >= value.duration) {
-          unawaited(_handleBookChapterEnd());
-        } else if (value.position < value.duration) {
-          _handledChapterEndIndex = null;
-        }
+    // Sample at roughly one frame for timed text. Native positions already
+    // include playback speed, so scaling them again would introduce drift.
+    final interval = Duration(milliseconds: _cues.isEmpty ? 50 : 16);
+    _positionTimer = Timer.periodic(interval, (_) {
+      unawaited(_refreshPosition());
+    });
+  }
+
+  Future<void> _refreshPosition({bool force = false}) async {
+    final player = _player;
+    if (!mounted ||
+        player == null ||
+        _backgroundTransitionHandled ||
+        _isScrubbingTimeline ||
+        _seekingPassage) {
+      return;
+    }
+    final value = player.value;
+    if (!force && !value.isPlaying && !value.isCompleted) return;
+    if (!force &&
+        value.isCompleted &&
+        _position >= value.duration &&
+        (_bookChapters.isEmpty ||
+            _handledChapterEndIndex == _bookChapterIndex)) {
+      return;
+    }
+
+    // The controller caches the requested time immediately on seek. Read the
+    // platform clock directly and discard replies from before the latest seek.
+    Duration? actual;
+    try {
+      actual = await _positionReads.read(() => player.position);
+    } catch (error) {
+      debugPrint('Could not read playback position: $error');
+      return;
+    }
+    if (actual == null ||
+        !mounted ||
+        player != _player ||
+        _backgroundTransitionHandled ||
+        _isScrubbingTimeline ||
+        _seekingPassage) {
+      return;
+    }
+    final current = player.value;
+    // At EOF the native position can stop just short of the last frame.
+    final finished = current.isCompleted &&
+        !current.isPlaying &&
+        current.position >= current.duration &&
+        (actual - current.duration).abs() <= const Duration(milliseconds: 100);
+    final next =
+        finished || actual > current.duration ? current.duration : actual;
+    if (_bookChapters.isNotEmpty) {
+      if (current.isCompleted &&
+          !current.isPlaying &&
+          next >= current.duration) {
+        unawaited(_handleBookChapterEnd());
+      } else if (next < current.duration) {
+        _handledChapterEndIndex = null;
       }
-      final nextPosition = value.position;
-      if (nextPosition != _position) {
-        final previousLine = _lineIndex;
-        setState(() {
-          _position = nextPosition;
-          _duration = value.duration;
-          _syncToPosition(nextPosition);
-        });
-        if (_lineIndex != previousLine && _focusWord == null) {
+    }
+    if (force || next != _position) {
+      final previousLine = _lineIndex;
+      final previousCue = _activeCue;
+      final previousFocus = _focusWord;
+      // Keep the clock current without rebuilding every word on every poll.
+      final redrawTimeline =
+          _position.inMilliseconds ~/ 100 != next.inMilliseconds ~/ 100;
+      _position = next;
+      _duration = current.duration;
+      _syncToPosition(next);
+      if (force ||
+          redrawTimeline ||
+          !current.isPlaying ||
+          previousCue != _activeCue ||
+          previousFocus != _focusWord) {
+        setState(() {});
+      }
+      if (_followPlayback && _focusWord == null) {
+        if (force || _lineIndex != previousLine) {
+          _scrollToActiveLine();
+        } else if (previousCue != _activeCue && _activeLineIsTall) {
           _scrollToActiveLine();
         }
       }
-    });
+    }
   }
 
   void _syncToPosition(Duration position) {
@@ -1964,88 +1819,41 @@ class _ReaderScreenState extends State<ReaderScreen>
     _lineIndex = cue.lineIndex;
   }
 
-  void _scrollToActiveLine({int retry = 0}) {
+  bool get _activeLineIsTall {
+    if (_lines.isEmpty || !_transcriptScrollController.hasClients) return false;
+    final row =
+        GlobalObjectKey(_lines[_lineIndex]).currentContext?.findRenderObject();
+    return row is RenderBox &&
+        row.hasSize &&
+        row.size.height >
+            _transcriptScrollController.position.viewportDimension;
+  }
+
+  Future<void> _scrollToActiveLine({bool returning = false}) async {
     if (!_followPlayback || _lines.isEmpty) return;
     final requestId = ++_scrollRequestId;
-    WidgetsBinding.instance.addPostFrameCallback((_) {
-      if (!mounted ||
-          requestId != _scrollRequestId ||
-          _lines.isEmpty ||
-          !_transcriptScrollController.hasClients) {
-        return;
-      }
-      _bringActiveLineIntoView(requestId, retry);
-    });
-  }
-
-  Future<void> _bringActiveLineIntoView(
-    int requestId,
-    int retry,
-  ) async {
-    var activeContext = GlobalObjectKey(_lines[_lineIndex]).currentContext;
-    if (activeContext == null) {
-      final position = _transcriptScrollController.position;
-      final estimatedOffset = _estimateActiveLineOffset(context);
-      final targetOffset =
-          estimatedOffset.clamp(0.0, position.maxScrollExtent).toDouble();
-      await _transcriptScrollController.animateTo(
-        targetOffset,
-        duration: const Duration(milliseconds: 350),
-        curve: Curves.easeInOutCubic,
-      );
-
-      if (!mounted ||
-          requestId != _scrollRequestId ||
-          !_followPlayback ||
-          _lines.isEmpty) {
-        return;
-      }
-      activeContext = GlobalObjectKey(_lines[_lineIndex]).currentContext;
-      if (activeContext == null) {
-        // A lazy list may need another layout pass to refine its scroll extent.
-        if (retry < 3) {
-          _scrollToActiveLine(retry: retry + 1);
-        }
-        return;
-      }
-    }
-
-    if (!mounted ||
-        !activeContext.mounted ||
-        requestId != _scrollRequestId ||
-        !_followPlayback) {
-      return;
-    }
-    await Scrollable.ensureVisible(
-      activeContext,
-      alignment: 0.08,
-      duration: const Duration(milliseconds: 350),
-      curve: Curves.easeInOutCubic,
+    final index = _lineIndex;
+    bool current() =>
+        mounted &&
+        requestId == _scrollRequestId &&
+        _followPlayback &&
+        index == _lineIndex;
+    final visible = await revealTranscriptWord(
+      _transcriptScrollController,
+      _lines,
+      index,
+      GlobalObjectKey(_lines[index]),
+      isCurrent: current,
+      alignment: returning ? 0.35 : 0.08,
+      duration: returning || _isScrubbingTimeline
+          ? Duration.zero
+          : Duration(milliseconds: (220 / _playbackSpeed.clamp(1, 2)).round()),
+      spokenWordKey: _spokenWordKey,
     );
-  }
-
-  double _estimateActiveLineOffset(BuildContext context) {
-    final textWidth =
-        (MediaQuery.sizeOf(context).width - 48).clamp(1.0, double.infinity);
-    var lineTop = 28.0;
-    for (var index = 0; index < _lineIndex; index++) {
-      final isCurrent = index == _lineIndex;
-      final painter = TextPainter(
-        text: TextSpan(
-          text: _lines[index].text,
-          style: TextStyle(
-            fontSize: isCurrent || _matchTranscriptLineSizes ? 31 : 25,
-            height: 1.35,
-            fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w600,
-          ),
-        ),
-        textDirection: Directionality.of(context),
-        textScaler: MediaQuery.textScalerOf(context),
-      )..layout(maxWidth: textWidth);
-      lineTop += painter.height + 26;
+    // Keep the action available if the viewport changed during layout.
+    if (!visible && current() && !_isScrubbingTimeline) {
+      setState(() => _followPlayback = false);
     }
-    return lineTop -
-        _transcriptScrollController.position.viewportDimension * 0.08;
   }
 
   Future<void> _seekToLine(TranscriptLine line) async {
@@ -2081,6 +1889,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
 
+    _positionReads.invalidate();
     _scrollRequestId++;
     setState(() {
       _seekingPassage = true;
@@ -2155,27 +1964,42 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   Future<Duration> _seekAndConfirmPosition(
       VideoPlayerController player, Duration target,
-      {int toleranceMs = 500}) async {
+      {int toleranceMs = 500, bool verifyStable = false}) async {
     // Android's ExoPlayer completes seekTo asynchronously. Reissuing seekTo
     // while polling can continually restart a long MP3 seek, so send it once
     // and wait for the native position to catch up.
     await player.seekTo(target);
     Duration? actual;
+    var confirmed = false;
     for (var poll = 0; poll < 40; poll++) {
       actual = await player.position;
       if (actual != null &&
+          !player.value.isBuffering &&
           (actual - target).inMilliseconds.abs() <= toleranceMs) {
-        return actual;
+        if (!verifyStable || confirmed) return actual;
+        confirmed = true;
+      } else {
+        confirmed = false;
       }
       await Future.delayed(const Duration(milliseconds: 100));
+    }
+    if (player.value.isBuffering || (verifyStable && confirmed)) {
+      throw StateError('Seek did not settle');
     }
     if (actual == null) throw StateError('No playback position available');
     return actual;
   }
 
-  void _resumeFollowingPlayback() {
-    setState(() => _followPlayback = true);
-    _scrollToActiveLine();
+  Future<void> _resumeFollowingPlayback() async {
+    final request = ++_scrollRequestId;
+    _positionReads.invalidate();
+    await _refreshPosition(force: true);
+    if (!mounted || request != _scrollRequestId || _lines.isEmpty) return;
+    setState(() {
+      _focusWord = null;
+      _followPlayback = true;
+    });
+    await _scrollToActiveLine(returning: true);
   }
 
   Future<void> _togglePlayback() async {
@@ -2185,45 +2009,118 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     if (player.value.isPlaying) {
+      _positionReads.invalidate();
       await player.pause();
+      await _refreshPosition(force: true);
       await _saveBookProgress();
     } else {
-      setState(() {
-        _followPlayback = true;
-        _position = player.value.position;
-        _syncToPosition(_position);
-      });
-      _scrollToActiveLine();
+      setState(() => _followPlayback = true);
       await player.play();
+      await _refreshPosition(force: true);
     }
     if (mounted) setState(() {});
   }
 
   Future<void> _seekBy(int seconds) async {
     final player = _player;
-    if (player == null) return;
-    _focusWord = null;
-    final next = _position + Duration(seconds: seconds);
-    final clamped = next < Duration.zero
-        ? Duration.zero
-        : (next > _duration ? _duration : next);
-    await player.seekTo(clamped);
-    unawaited(_saveBookProgress());
-    if (mounted) {
-      setState(() {
-        _followPlayback = true;
-        _position = clamped;
-        _syncToPosition(clamped);
-      });
-      _scrollToActiveLine();
+    if (player == null || _seekingPassage || _isScrubbingTimeline) return;
+    final resume = player.value.isPlaying;
+    _positionReads.invalidate();
+    _scrollRequestId++;
+    setState(() {
+      _seekingPassage = true;
+      _focusWord = null;
+      _error = null;
+    });
+    try {
+      if (resume) await player.pause();
+      if (!mounted || player != _player) return;
+      final current = await player.position;
+      if (!mounted || player != _player) return;
+      if (current == null) throw StateError('No playback position');
+      final target = skipTarget(current, player.value.duration, seconds);
+      await _seekInMedia(player, target, resume);
+    } catch (error) {
+      if (mounted && player == _player) {
+        _showError('Could not skip. Check playback and try again.');
+      }
+    } finally {
+      if (mounted) setState(() => _seekingPassage = false);
     }
+  }
+
+  Future<void> _seekInMedia(
+      VideoPlayerController player, Duration target, bool resume) async {
+    final actual = await _seekAndConfirmPosition(player, target,
+        toleranceMs: 80, verifyStable: true);
+    if (!mounted || player != _player) return;
+    setState(() {
+      _position = actual;
+      _followPlayback = true;
+      _syncToPosition(actual);
+    });
+    if ((actual - target).abs() > const Duration(milliseconds: 80)) {
+      _scrollToActiveLine();
+      _showError(
+          'The player missed the requested time. Playback is paused. Try again.');
+      return;
+    }
+    if (_lines.isNotEmpty &&
+        WidgetsBinding.instance.lifecycleState == AppLifecycleState.resumed) {
+      final visible = await revealTranscriptWord(_transcriptScrollController,
+          _lines, _lineIndex, GlobalObjectKey(_lines[_lineIndex]));
+      if (!visible && mounted && player == _player) _scrollToActiveLine();
+    }
+    if (!mounted || player != _player) return;
+    final lineBeforeRestart = _lineIndex;
+    // video_player restarts from zero if play() is called at the end.
+    if (resume &&
+        target < player.value.duration &&
+        actual < player.value.duration &&
+        (_keepAudioPlayingInBackground ||
+            WidgetsBinding.instance.lifecycleState ==
+                AppLifecycleState.resumed)) {
+      final elapsed = Stopwatch()..start();
+      await player.play();
+      // A seek can initially report the target and move once decoding restarts.
+      await Future<void>.delayed(const Duration(milliseconds: 100));
+      if (!mounted || player != _player) return;
+      final running = await player.position;
+      if (!mounted || player != _player) return;
+      if (running == null ||
+          !positionAfterRestartMatches(
+              actual, running, elapsed.elapsed, player.value.playbackSpeed)) {
+        await player.pause();
+        if (!mounted || player != _player) return;
+        final landed = await player.position;
+        if (!mounted || player != _player) return;
+        setState(() {
+          _position = landed ?? running ?? actual;
+          _syncToPosition(_position);
+        });
+        _scrollToActiveLine();
+        _showError(
+            'Playback jumped again after seeking. Paused at the reported position. Try again.');
+        return;
+      }
+      setState(() {
+        _position = running;
+        _syncToPosition(running);
+      });
+      if (_lineIndex != lineBeforeRestart) _scrollToActiveLine();
+    }
+    unawaited(_saveBookProgress());
   }
 
   void _beginTimelineScrub(double _) {
     final player = _player;
-    if (player == null || _duration == Duration.zero || _isScrubbingTimeline) {
+    if (player == null ||
+        _duration == Duration.zero ||
+        _isScrubbingTimeline ||
+        _seekingPassage) {
       return;
     }
+    _positionReads.invalidate();
     _focusWord = null;
     _wasPlayingBeforeTimelineScrub = player.value.isPlaying;
     setState(() {
@@ -2237,7 +2134,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   }
 
   void _previewTimelinePosition(double fraction) {
-    if (_duration == Duration.zero) return;
+    if (_duration == Duration.zero || _seekingPassage) return;
     final target = Duration(
       milliseconds: (_duration.inMilliseconds * fraction).round(),
     );
@@ -2256,32 +2153,31 @@ class _ReaderScreenState extends State<ReaderScreen>
     final target = Duration(
       milliseconds: (_duration.inMilliseconds * fraction).round(),
     );
+    if (_seekingPassage) return;
+    setState(() => _seekingPassage = true);
     try {
       await _timelinePauseFuture;
-      final actual = await _seekAndConfirmPosition(player, target);
-      if (!mounted) return;
-      setState(() {
-        _isScrubbingTimeline = false;
-        _followPlayback = true;
-        _position = actual;
-        _syncToPosition(actual);
-      });
-      _scrollToActiveLine();
-      unawaited(_saveBookProgress());
+      if (!mounted || player != _player) return;
+      await _seekInMedia(player, target, _wasPlayingBeforeTimelineScrub);
     } catch (error) {
-      if (mounted) {
-        setState(() => _isScrubbingTimeline = false);
-        _showError('Could not seek to that playback position: $error');
+      if (mounted && player == _player) {
+        _showError('Could not seek to that playback position. Try again.');
       }
     } finally {
-      if (_wasPlayingBeforeTimelineScrub) await player.play();
-      _wasPlayingBeforeTimelineScrub = false;
-      _timelinePauseFuture = null;
+      if (mounted) {
+        setState(() {
+          _isScrubbingTimeline = false;
+          _seekingPassage = false;
+          _wasPlayingBeforeTimelineScrub = false;
+          _timelinePauseFuture = null;
+        });
+      }
     }
   }
 
   Future<void> _disposePlayer() async {
     _positionTimer?.cancel();
+    _positionReads.invalidate();
     _focusWord = null;
     _scrollRequestId++;
     final old = _player;
@@ -2502,6 +2398,13 @@ class _ReaderScreenState extends State<ReaderScreen>
             )}',
             style: const TextStyle(fontSize: 11),
           ),
+          if (_duration > Duration.zero)
+            Padding(
+              padding: const EdgeInsets.only(left: 6),
+              child: Text('${remainingPercent(_position, _duration)}% left',
+                  style: const TextStyle(
+                      fontSize: 11, fontWeight: FontWeight.w600)),
+            ),
         ],
       ),
     );
@@ -2537,9 +2440,9 @@ class _ReaderScreenState extends State<ReaderScreen>
       children: [
         NotificationListener<UserScrollNotification>(
           onNotification: (notification) {
-            if (notification.direction != ScrollDirection.idle &&
-                _followPlayback) {
-              setState(() => _followPlayback = false);
+            if (notification.direction != ScrollDirection.idle) {
+              _scrollRequestId++;
+              if (_followPlayback) setState(() => _followPlayback = false);
             }
             return false;
           },
@@ -2569,6 +2472,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                 child: Padding(
                   padding: const EdgeInsets.only(bottom: 26),
                   child: RichText(
+                    textAlign:
+                        _justifyText ? TextAlign.justify : TextAlign.start,
                     text: TextSpan(
                       style: TextStyle(
                         fontSize: lineFontSize,
@@ -2657,7 +2562,11 @@ class _ReaderScreenState extends State<ReaderScreen>
           ),
           child: Text(
             value,
-            key: isFocusWord ? _focusWordKey : null,
+            key: isFocusWord
+                ? _focusWordKey
+                : isSelectedCue
+                    ? _spokenWordKey
+                    : null,
             style: style,
           ),
         ),
@@ -2935,7 +2844,13 @@ class _ReaderScreenState extends State<ReaderScreen>
     setState(() => _changingSpeed = true);
     try {
       await player.setPlaybackSpeed(speed);
-      if (mounted && player == _player) _playbackSpeed = speed;
+      if (mounted && player == _player) {
+        _playbackSpeed = speed;
+        if (player.value.isPlaying) {
+          _positionReads.invalidate();
+          await _refreshPosition(force: true);
+        }
+      }
     } catch (error) {
       if (!mounted || player != _player) return;
       try {
@@ -3068,8 +2983,8 @@ class _ReaderScreenState extends State<ReaderScreen>
             mainAxisAlignment: MainAxisAlignment.center,
             children: [
               IconButton(
-                tooltip: 'Back 15 seconds',
-                onPressed: _player == null ? null : () => _seekBy(-15),
+                tooltip: 'Back 10 seconds',
+                onPressed: _player == null ? null : () => _seekBy(-10),
                 icon: const Icon(Icons.replay_10, size: 34),
               ),
               const SizedBox(width: 30),
@@ -3106,8 +3021,8 @@ class _ReaderScreenState extends State<ReaderScreen>
               ),
               const SizedBox(width: 30),
               IconButton(
-                tooltip: 'Forward 15 seconds',
-                onPressed: _player == null ? null : () => _seekBy(15),
+                tooltip: 'Forward 10 seconds',
+                onPressed: _player == null ? null : () => _seekBy(10),
                 icon: const Icon(Icons.forward_10, size: 34),
               ),
             ],
@@ -3141,6 +3056,280 @@ class _CenteredPlayTrianglePainter extends CustomPainter {
   bool shouldRepaint(_CenteredPlayTrianglePainter oldDelegate) => false;
 }
 
+const _readingPalette = <String>[
+  '#FFFFFF',
+  '#E0E0E0',
+  '#9E9E9E',
+  '#000000',
+  '#FF5252',
+  '#FF9800',
+  '#FFEB3B',
+  '#8BC34A',
+  '#00E676',
+  '#00BCD4',
+  '#2196F3',
+  '#3F51B5',
+  '#9C27B0',
+  '#E91E63',
+  '#795548',
+  '#B94F00',
+];
+
+Future<void> showColorPalette(
+  BuildContext context,
+  String selected,
+  ValueChanged<String> onSelected,
+) async {
+  var copied = false;
+  const createOwnColor = '__create_own_color__';
+  final color = await showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      title: const Text('Choose a color'),
+      scrollable: true,
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel')),
+      ],
+      content: Column(
+        mainAxisSize: MainAxisSize.min,
+        crossAxisAlignment: CrossAxisAlignment.stretch,
+        children: [
+          Row(children: [
+            CircleAvatar(backgroundColor: _colorFromHex(selected), radius: 16),
+            const SizedBox(width: 12),
+            Expanded(
+                child: Column(
+                    crossAxisAlignment: CrossAxisAlignment.start,
+                    children: [
+                  const Text('Current color'),
+                  Text(selected,
+                      style: Theme.of(context).textTheme.titleMedium),
+                ])),
+            StatefulBuilder(
+                builder: (context, update) => IconButton(
+                    tooltip: copied ? 'Color code copied' : 'Copy color code',
+                    icon: Icon(copied ? Icons.check : Icons.copy),
+                    onPressed: () async {
+                      try {
+                        await Clipboard.setData(ClipboardData(text: selected));
+                        if (context.mounted) update(() => copied = true);
+                      } on PlatformException {
+                        if (context.mounted) {
+                          update(() => copied = false);
+                          ScaffoldMessenger.of(context).showSnackBar(
+                              const SnackBar(
+                                  content:
+                                      Text('Could not copy the color code.')));
+                        }
+                      }
+                    })),
+          ]),
+          const Divider(height: 24),
+          Wrap(
+            spacing: 10,
+            runSpacing: 10,
+            children: _readingPalette.map((hex) {
+              final isSelected = hex == selected;
+              return Tooltip(
+                message: hex,
+                child: InkWell(
+                  onTap: () => Navigator.pop(context, hex),
+                  customBorder: const CircleBorder(),
+                  child: Container(
+                    width: 42,
+                    height: 42,
+                    decoration: BoxDecoration(
+                      color: _colorFromHex(hex),
+                      shape: BoxShape.circle,
+                      border: Border.all(
+                        color: isSelected
+                            ? Colors.lightBlueAccent
+                            : Colors.white54,
+                        width: isSelected ? 4 : 1,
+                      ),
+                    ),
+                    child: isSelected
+                        ? Icon(Icons.check,
+                            color: ThemeData.estimateBrightnessForColor(
+                                        _colorFromHex(hex)) ==
+                                    Brightness.dark
+                                ? Colors.white
+                                : Colors.black)
+                        : null,
+                  ),
+                ),
+              );
+            }).toList(),
+          ),
+          const SizedBox(height: 12),
+          Align(
+            alignment: Alignment.centerRight,
+            child: TextButton.icon(
+              icon: const Icon(Icons.colorize),
+              label: const Text('Edit custom color'),
+              onPressed: () => Navigator.pop(context, createOwnColor),
+            ),
+          ),
+        ],
+      ),
+    ),
+  );
+  if (color == createOwnColor) {
+    if (!context.mounted) return;
+    final custom = await showDialog<String>(
+        context: context, builder: (_) => _CustomColorDialog(selected));
+    if (context.mounted && custom != null) onSelected(custom);
+  } else if (color != null && context.mounted) {
+    onSelected(color);
+  }
+}
+
+class _CustomColorDialog extends StatefulWidget {
+  const _CustomColorDialog(this.initialHex);
+  final String initialHex;
+
+  @override
+  State<_CustomColorDialog> createState() => _CustomColorDialogState();
+}
+
+class _CustomColorDialogState extends State<_CustomColorDialog> {
+  late final controller = TextEditingController(text: widget.initialHex);
+  late var hsv = HSVColor.fromColor(_colorFromHex(widget.initialHex));
+  String? validationMessage;
+
+  @override
+  void dispose() {
+    controller.dispose();
+    super.dispose();
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    void updateFromSliders(HSVColor next) {
+      hsv = next;
+      final color = next.toColor();
+      final hex =
+          '#${color.toARGB32().toRadixString(16).substring(2).toUpperCase()}';
+      controller.value = TextEditingValue(
+        text: hex,
+        selection: TextSelection.collapsed(offset: hex.length),
+      );
+      validationMessage = null;
+      setState(() {});
+    }
+
+    final screenHeight = MediaQuery.sizeOf(context).height;
+    final keyboardHeight = MediaQuery.viewInsetsOf(context).bottom;
+    final availableContentHeight =
+        (screenHeight - keyboardHeight - 230).clamp(160.0, 480.0);
+
+    return AlertDialog(
+      scrollable: true,
+      insetPadding: const EdgeInsets.symmetric(horizontal: 20, vertical: 24),
+      title: const Text('Custom color'),
+      content: SizedBox(
+        width: MediaQuery.sizeOf(context).width < 500
+            ? MediaQuery.sizeOf(context).width - 80
+            : 360,
+        child: ConstrainedBox(
+          constraints: BoxConstraints(maxHeight: availableContentHeight),
+          child: SingleChildScrollView(
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Center(
+                  child: Container(
+                    width: 64,
+                    height: 64,
+                    decoration: BoxDecoration(
+                      color: hsv.toColor(),
+                      shape: BoxShape.circle,
+                      border: Border.all(color: Colors.white70, width: 2),
+                    ),
+                  ),
+                ),
+                const SizedBox(height: 12),
+                Text('Hue  ${hsv.hue.round()}°'),
+                Slider(
+                  min: 0,
+                  max: 360,
+                  divisions: 360,
+                  value: hsv.hue,
+                  onChanged: (value) => updateFromSliders(hsv.withHue(value)),
+                ),
+                Text('Saturation  ${(hsv.saturation * 100).round()}%'),
+                Slider(
+                  divisions: 100,
+                  value: hsv.saturation,
+                  onChanged: (value) =>
+                      updateFromSliders(hsv.withSaturation(value)),
+                ),
+                Text('Brightness  ${(hsv.value * 100).round()}%'),
+                Slider(
+                  divisions: 100,
+                  value: hsv.value,
+                  onChanged: (value) => updateFromSliders(hsv.withValue(value)),
+                ),
+                TextField(
+                  controller: controller,
+                  scrollPadding: EdgeInsets.only(
+                    bottom: MediaQuery.viewInsetsOf(context).bottom + 24,
+                  ),
+                  decoration: InputDecoration(
+                    labelText: 'Exact color',
+                    helperText: validationMessage == null
+                        ? 'Use the sliders or enter #RRGGBB.'
+                        : null,
+                    errorText: validationMessage,
+                  ),
+                  onChanged: (value) {
+                    if (_validateColorHex(value) == null) {
+                      hsv = HSVColor.fromColor(_colorFromHex(value));
+                    }
+                    setState(() => validationMessage = null);
+                  },
+                ),
+              ],
+            ),
+          ),
+        ),
+      ),
+      actions: [
+        TextButton(
+          onPressed: () => Navigator.pop(context),
+          child: const Text('Cancel'),
+        ),
+        FilledButton(
+          onPressed: () {
+            final hex = controller.text.trim().toUpperCase();
+            final error = _validateColorHex(hex);
+            if (error != null) {
+              setState(() => validationMessage = error);
+              return;
+            }
+            Navigator.pop(context, hex);
+          },
+          child: const Text('Use this color'),
+        ),
+      ],
+    );
+  }
+}
+
+String? _validateColorHex(String? value) {
+  if (value == null || !RegExp(r'^#[0-9A-Fa-f]{6}$').hasMatch(value.trim())) {
+    return 'Enter a 6-digit color such as #B0B0B0';
+  }
+  return null;
+}
+
+Color _colorFromHex(String value) => Color(
+      int.parse(value.trim().substring(1), radix: 16) | 0xFF000000,
+    );
+
 class _ReaderSettings {
   const _ReaderSettings({
     required this.model,
@@ -3155,6 +3344,7 @@ class _ReaderSettings {
     required this.keepReadLinesHighlighted,
     required this.currentLineFontSize,
     required this.matchTranscriptLineSizes,
+    required this.justifyText,
     required this.hideSpokenWords,
     required this.keepAudioPlayingInBackground,
   });
@@ -3171,6 +3361,7 @@ class _ReaderSettings {
   final bool keepReadLinesHighlighted;
   final double currentLineFontSize;
   final bool matchTranscriptLineSizes;
+  final bool justifyText;
   final bool hideSpokenWords;
   final bool keepAudioPlayingInBackground;
 }
@@ -3178,6 +3369,28 @@ class _ReaderSettings {
 String _formatSyncOffset(int milliseconds) {
   if (milliseconds > 0) return '+$milliseconds ms';
   return '$milliseconds ms';
+}
+
+bool positionAfterRestartMatches(
+    Duration start, Duration reported, Duration elapsed, double speed) {
+  const tolerance = Duration(milliseconds: 80);
+  return reported >= start - tolerance &&
+      reported <= start + elapsed * speed + tolerance;
+}
+
+// Round up so 0% is reserved for the end of playback.
+int remainingPercent(Duration position, Duration duration) {
+  final total = duration.inMicroseconds;
+  if (total <= 0) return 0;
+  final left = (total - position.inMicroseconds).clamp(0, total);
+  return (left * 100 + total - 1) ~/ total;
+}
+
+Duration skipTarget(Duration position, Duration duration, int seconds) {
+  final next = position + Duration(seconds: seconds);
+  return next < Duration.zero
+      ? Duration.zero
+      : (next > duration ? duration : next);
 }
 
 Duration cuePlaybackPosition(TranscriptCue cue, int offsetMs) {
@@ -3540,23 +3753,42 @@ Future<WordBookmark?> showBookmarkEditor(
 
 // A lazy list only mounts nearby rows. Narrow the scroll range using actual
 // mounted rows, then align the exact word, even if its line wraps.
-Future<bool> revealTranscriptWord(ScrollController controller,
-    List<TranscriptLine> lines, int index, GlobalKey wordKey) async {
+Future<bool> revealTranscriptWord(
+  ScrollController controller,
+  List<TranscriptLine> lines,
+  int index,
+  GlobalKey wordKey, {
+  bool Function()? isCurrent,
+  double alignment = 0.5,
+  Duration duration = Duration.zero,
+  GlobalKey? spokenWordKey,
+}) async {
   var lower = 0.0;
   var upper = double.infinity;
   for (var attempt = 0; attempt < 24; attempt++) {
     await WidgetsBinding.instance.endOfFrame;
-    if (!controller.hasClients || index >= lines.length) return false;
-    final word = wordKey.currentContext;
-    if (word != null && word.mounted) {
-      await Scrollable.ensureVisible(word, alignment: 0.5);
+    if (isCurrent?.call() == false ||
+        !controller.hasClients ||
+        index >= lines.length) {
+      return false;
+    }
+    final row = wordKey.currentContext;
+    if (row != null && row.mounted) {
+      final height = controller.position.viewportDimension;
+      final tall = (row.findRenderObject() as RenderBox).size.height > height;
+      final target = tall ? spokenWordKey?.currentContext ?? row : row;
+      await Scrollable.ensureVisible(target,
+          alignment: tall && target == row ? 0 : alignment,
+          duration: duration,
+          curve: Curves.easeInOutCubic);
+      if (isCurrent?.call() == false) return false;
       await WidgetsBinding.instance.endOfFrame;
-      if (!word.mounted || !controller.hasClients) return false;
-      final box = word.findRenderObject() as RenderBox;
+      if (isCurrent?.call() == false || !controller.hasClients) return false;
+      if (!target.mounted) continue;
+      final box = target.findRenderObject() as RenderBox;
       final viewport = RenderAbstractViewport.of(box);
       final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
-      if (top >= -1 &&
-          top + box.size.height <= controller.position.viewportDimension + 1) {
+      if (top >= -1 && top + box.size.height.clamp(0, height) <= height + 1) {
         return true;
       }
       continue;
@@ -3576,4 +3808,61 @@ Future<bool> revealTranscriptWord(ScrollController controller,
     controller.jumpTo(next.clamp(0.0, position.maxScrollExtent));
   }
   return false;
+}
+
+class CompactTimingControl extends StatelessWidget {
+  const CompactTimingControl(
+      {super.key, required this.offsetMs, required this.onChanged});
+
+  final int offsetMs;
+  final ValueChanged<int> onChanged;
+
+  @override
+  Widget build(BuildContext context) => Row(
+        children: [
+          IconButton(
+            tooltip: 'Delay highlight by 30 ms',
+            onPressed: offsetMs <= -10000
+                ? null
+                : () => onChanged((offsetMs - 30).clamp(-10000, 10000)),
+            icon: const Icon(Icons.remove),
+          ),
+          Expanded(
+              child: Slider(
+            min: -10000,
+            max: 10000,
+            divisions: 200,
+            value: offsetMs.toDouble(),
+            label: _formatSyncOffset(offsetMs),
+            onChanged: (value) => onChanged(value.round()),
+          )),
+          IconButton(
+            tooltip: 'Advance highlight by 30 ms',
+            onPressed: offsetMs >= 10000
+                ? null
+                : () => onChanged((offsetMs + 30).clamp(-10000, 10000)),
+            icon: const Icon(Icons.add),
+          ),
+        ],
+      );
+}
+
+// Allow only one outstanding platform read per uninterrupted playback period.
+// An old reply must never release the lock held by a newer read.
+class PlaybackPositionReads {
+  Object? _pending;
+
+  void invalidate() => _pending = null;
+
+  Future<Duration?> read(Future<Duration?> Function() getPosition) async {
+    if (_pending != null) return null;
+    final request = Object();
+    _pending = request;
+    try {
+      final position = await getPosition();
+      return identical(_pending, request) ? position : null;
+    } finally {
+      if (identical(_pending, request)) _pending = null;
+    }
+  }
 }
