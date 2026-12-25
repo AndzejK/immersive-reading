@@ -10,9 +10,15 @@ import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
 import 'book_library.dart';
+import 'audiobook_library.dart';
+import 'reading_tools.dart';
+import 'reading_dialogs.dart';
 import 'dictionary.dart';
 import 'transcription_service.dart';
 import 'transcript_search.dart';
+
+part 'reading_settings.dart';
+part 'library_dialog.dart';
 
 void main() {
   runApp(const ImmersiveReadingApp());
@@ -91,6 +97,17 @@ class _ReaderScreenState extends State<ReaderScreen>
   bool _keepReadLinesHighlighted = false;
   bool _matchTranscriptLineSizes = false;
   bool _justifyText = false;
+  final _themes = <String, ReadingTheme>{};
+  final _journal = ReadingJournal();
+  late final Future<bool> _journalReady;
+  Timer? _journalTimer;
+  Timer? _sleepTimer;
+  DateTime? _sleepDeadline;
+  bool _sleepExpired = false;
+  bool _focusMode = false;
+  bool _sentencePause = false;
+  ReadingSentence? _pausedSentence;
+  List<ReadingSentence> _sentences = [];
   bool _hideSpokenWords = false;
   bool _keepAudioPlayingInBackground = false;
   bool _wasPlayingBeforeBackground = false;
@@ -99,7 +116,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   int _maxWordsPerLine = 6;
   int _transcriptSyncOffsetMs = 0;
   String? _transcriptionMessage;
-  bool _isLoading = false;
+  bool _isLoading = true;
   bool _isTranscribing = false;
   bool _isAdvancingChapter = false;
   bool _isScrubbingTimeline = false;
@@ -108,17 +125,21 @@ class _ReaderScreenState extends State<ReaderScreen>
   late Future<void> _wordDataReady;
   int? _handledChapterEndIndex;
   String? _lastPickerDirectory;
-  String? _bookFolderUri;
-  String? _bookFolderPath;
-  String? _bookFolderBookmark;
-  String? _bookTitle;
+  AudiobookLibrary _library = AudiobookLibrary();
+  SavedBook? _book;
+  final _unavailable = <Uri>{};
+  late File _progressFile;
+  late Directory _transcriptRoot;
+  bool _libraryReadFailed = false;
+  String? get _bookTitle => _book?.title;
   int _bookChapterIndex = 0;
-  final List<BookChapter> _bookChapters = [];
+  List<BookChapter> get _bookChapters => _book?.chapters ?? const [];
 
   @override
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    _journalReady = _loadJournal();
     _wordDataReady = _restoreWordData();
     unawaited(_setScreenAwake(true));
     unawaited(_restoreLastPickerDirectory());
@@ -131,6 +152,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     unawaited(_setScreenAwake(state == AppLifecycleState.resumed));
     if (state != AppLifecycleState.resumed) {
       unawaited(_saveBookProgress());
+      if (_journal.running) unawaited(_saveJournal());
     }
     if ((state == AppLifecycleState.paused ||
             state == AppLifecycleState.hidden) &&
@@ -143,7 +165,10 @@ class _ReaderScreenState extends State<ReaderScreen>
         unawaited(player!.pause());
       }
     } else if (state == AppLifecycleState.resumed) {
-      final shouldResume = _wasPlayingBeforeBackground;
+      if (_sleepDeadline?.isAfter(DateTime.now()) == false) {
+        unawaited(_expireSleepTimer());
+      }
+      final shouldResume = _wasPlayingBeforeBackground && !_sleepExpired;
       _wasPlayingBeforeBackground = false;
       _backgroundTransitionHandled = false;
       if (!_keepAudioPlayingInBackground && shouldResume) {
@@ -172,8 +197,16 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  TranscriptCue? get _activeCue =>
-      _cueAtMilliseconds(_position.inMilliseconds + _transcriptSyncOffsetMs);
+  // A native pause can land just inside the next cue. Keep the completed
+  // sentence visible without changing the player's actual resume position.
+  int _displayTime(Duration position) {
+    final paused = _pausedSentence;
+    return paused == null
+        ? position.inMilliseconds + _transcriptSyncOffsetMs
+        : paused.end - 1;
+  }
+
+  TranscriptCue? get _activeCue => _cueAtMilliseconds(_displayTime(_position));
 
   TranscriptCue? _cueAtMilliseconds(int milliseconds) {
     if (_cues.isEmpty || milliseconds < _cues.first.startMs) return null;
@@ -218,11 +251,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     if (selectedFile == null) return;
     await _saveBookProgress();
     _bookAutosaveTimer?.cancel();
-    _bookFolderUri = null;
-    _bookFolderPath = null;
-    _bookFolderBookmark = null;
-    _bookTitle = null;
-    _bookChapters.clear();
+    _book = null;
     _bookChapterIndex = 0;
     if (selectedFile.path != null) {
       await _rememberPickerDirectory(selectedFile.path!);
@@ -265,6 +294,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         _position = Duration.zero;
         _isLoading = false;
       });
+      _indexSentences();
+      _watchPlayer(controller);
       _startPositionUpdates();
     } catch (error) {
       await controller?.dispose();
@@ -324,67 +355,169 @@ class _ReaderScreenState extends State<ReaderScreen>
     );
   }
 
-  Future<void> _pickBookFolder() async {
+  Future<void> _showLibrary() async {
+    if (_libraryReadFailed) {
+      _showError(
+          'Could not read the library. Your saved file was left unchanged.');
+      return;
+    }
     try {
-      final folderUri = await _chooseBookFolder();
-      if (folderUri == null) return;
-
-      String? folderPath;
-      String? folderBookmark;
-      if (Platform.isMacOS) {
-        folderPath = folderUri.toFilePath();
-        folderBookmark = await _screenAwakeChannel.invokeMethod<String>(
-          'createBookFolderBookmark',
-          {'path': folderPath},
-        );
-        await _rememberPickerDirectory(folderPath);
-      }
-
-      final chapters = pairBookFiles(
-        await _listBookFolder(folderUri, folderPath: folderPath),
-      );
-      if (chapters.isEmpty) {
-        _showError(
-            'No supported audio or video files were found in this folder.');
-        return;
-      }
-
+      await _player?.pause();
       await _saveBookProgress();
-      await _disposePlayer();
-      await _cleanupTemporaryTranscript();
-      _temporaryTranscriptFile = null;
-      final segments = folderUri.pathSegments
-          .where((segment) => segment.isNotEmpty)
-          .toList();
-      setState(() {
-        _bookFolderUri = folderUri.toString();
-        _bookFolderPath = folderPath;
-        _bookFolderBookmark = folderBookmark;
-        _bookTitle =
-            segments.isEmpty ? 'Audiobook' : Uri.decodeComponent(segments.last);
-        _bookChapters
-          ..clear()
-          ..addAll(chapters);
-        _bookChapterIndex = 0;
-        _position = Duration.zero;
-        _duration = Duration.zero;
-        _mediaPath = null;
-        _mediaName = null;
-        _isLoading = true;
-        _error = null;
-        _transcriptionMessage = null;
-      });
-      _startBookAutosaveTimer();
-      await _openBookChapter(0, saveCurrent: false);
     } catch (error) {
-      _showError('Could not open this audiobook folder: $error');
+      _showError('Could not pause playback. $error');
+      return;
+    }
+    if (!mounted) return;
+    final choice = await showDialog<LibraryChoice>(
+      context: context,
+      builder: (_) =>
+          LibraryDialog(books: _library.recent, unavailable: _unavailable),
+    );
+    if (!mounted || choice == null) return;
+    final book = choice.book;
+    if (choice.action == LibraryAction.add) {
+      await _openLibraryBook(pick: true);
+      return;
+    }
+    if (book == null) return;
+    switch (choice.action) {
+      case LibraryAction.add:
+        return;
+      case LibraryAction.resume:
+      case LibraryAction.locate:
+        await _openLibraryBook(
+            previous: book, pick: choice.action == LibraryAction.locate);
+      case LibraryAction.restart:
+      case LibraryAction.remove:
+        final remove = choice.action == LibraryAction.remove;
+        final confirmed = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+            title: Text(remove
+                ? 'Remove “${book.title}”?'
+                : 'Restart “${book.title}”?'),
+            content: Text(remove
+                ? 'This removes the library entry and its saved position. Your files stay in place.'
+                : 'This replaces your saved position with the beginning of chapter 1.'),
+            actions: [
+              TextButton(
+                  onPressed: () => Navigator.pop(context, false),
+                  child: const Text('Cancel')),
+              FilledButton(
+                  onPressed: () => Navigator.pop(context, true),
+                  child: Text(remove ? 'Remove' : 'Restart')),
+            ],
+          ),
+        );
+        if (!mounted || confirmed != true) return;
+        if (!remove) {
+          await _openLibraryBook(previous: book, restart: true);
+          return;
+        }
+        if (_book == book) {
+          _bookAutosaveTimer?.cancel();
+          _book = null;
+          await _disposePlayer();
+          await _cleanupTemporaryTranscript();
+          if (!mounted) return;
+          setState(() {
+            _temporaryTranscriptFile = null;
+            _mediaName = _mediaPath = _error = _transcriptionMessage = null;
+            _position = _duration = Duration.zero;
+            _lines.clear();
+            _cues.clear();
+            _wordCuesByLine.clear();
+            _lineIndex = _bookChapterIndex = 0;
+          });
+        }
+        _library.books.remove(book.folder);
+        _unavailable.remove(book.folder);
+        if (_library.active == book.folder) _library.active = null;
+        await _persistLibrary();
+      case LibraryAction.complete:
+      case LibraryAction.reopen:
+        book.completed = choice.action == LibraryAction.complete;
+        await _persistLibrary();
     }
   }
 
-  Future<List<BookFileEntry>> _listBookFolder(
-    Uri folderUri, {
-    String? folderPath,
-  }) async {
+  Future<String?> _activateFolder(String bookmark) =>
+      _screenAwakeChannel.invokeMethod<String>(
+          'activateBookFolderBookmark', {'bookmark': bookmark});
+
+  Future<void> _openLibraryBook(
+      {SavedBook? previous, bool pick = false, bool restart = false}) async {
+    setState(() => _isLoading = true);
+    final oldBookmark = _book?.bookmark;
+    try {
+      final selected = pick ? await _chooseBookFolder() : previous?.folder;
+      if (selected == null || !mounted) return;
+      var folder = selected;
+      var bookmark = previous?.bookmark;
+      if (Platform.isMacOS) {
+        if (pick) {
+          bookmark = await _screenAwakeChannel.invokeMethod<String>(
+              'createBookFolderBookmark', {'path': folder.toFilePath()});
+          await _rememberPickerDirectory(folder.toFilePath());
+        } else if (bookmark != null) {
+          final path = await _activateFolder(bookmark);
+          if (path != null &&
+              Uri.directory(path) != Uri.directory(folder.toFilePath())) {
+            folder = Uri.directory(path);
+          }
+        }
+      }
+      final files = await _listBookFolder(folder);
+      if (files.isEmpty && previous != null) {
+        throw const FileSystemException(
+            'No files found in the selected folder.');
+      }
+      final candidate = _library.prepare(folder, bookmark, files,
+          previous: previous,
+          restart: restart,
+          transcriptRoot: _transcriptRoot.uri);
+      if (!mounted) return;
+      _unavailable.remove(previous?.folder);
+      _unavailable.remove(candidate.folder);
+
+      await _openBookChapter(candidate.chapterIndex,
+          resumePositionMs: candidate.positionMs,
+          opening: candidate,
+          saveCurrent: false);
+      if (!mounted) return;
+      if (_player == null) {
+        _bookAutosaveTimer?.cancel();
+        setState(() {
+          _book = null;
+          _mediaPath = _mediaName = null;
+          _bookChapterIndex = 0;
+        });
+        return;
+      }
+      _library.activate(candidate, previous: previous);
+      _startBookAutosaveTimer();
+      await _saveBookProgress();
+    } catch (error) {
+      if (!pick && previous != null && error is! FormatException) {
+        _unavailable.add(previous.folder);
+      }
+      if (Platform.isMacOS && oldBookmark != null) {
+        try {
+          await _activateFolder(oldBookmark);
+        } catch (restoreError) {
+          debugPrint('Could not reactivate previous folder: $restoreError');
+        }
+      }
+      _showError(error is FormatException
+          ? error.message
+          : 'Folder unavailable. Reconnect the drive or use My Library → Locate folder. $error');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
+    }
+  }
+
+  Future<List<BookFileEntry>> _listBookFolder(Uri folderUri) async {
     if (Platform.isAndroid) {
       final result = await _bookFilesChannel.invokeMethod<List<dynamic>>(
         'listDirectory',
@@ -400,7 +533,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           .toList();
     }
 
-    final path = folderPath ?? folderUri.toFilePath();
+    final path = folderUri.toFilePath();
     final entities = await Directory(path).list(followLinks: false).toList();
     return entities
         .whereType<File>()
@@ -413,23 +546,29 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   Future<void> _openBookChapter(
     int index, {
+    SavedBook? opening,
     int resumePositionMs = 0,
     bool autoplay = false,
     bool saveCurrent = true,
   }) async {
-    if (index < 0 || index >= _bookChapters.length) return;
+    final chapters = opening?.chapters ?? _bookChapters;
+    if (index < 0 || index >= chapters.length) return;
+    setState(() => _isLoading = true);
+    if (autoplay) _sleepExpired = false;
     if (saveCurrent) await _saveBookProgress();
     await _disposePlayer();
     await _cleanupTemporaryTranscript();
     _temporaryTranscriptFile = null;
 
-    final chapter = _bookChapters[index];
+    if (!mounted) return;
+    final chapter = chapters[index];
     final mediaUri = chapter.mediaUri;
     final mediaPath = Platform.isAndroid && mediaUri.scheme == 'content'
         ? mediaUri.toString()
         : mediaUri.toFilePath();
     setState(() {
-      _isLoading = true;
+      if (opening != null) _book = opening;
+      _followPlayback = true;
       _error = null;
       _mediaPath = mediaPath;
       _mediaName = chapter.mediaName;
@@ -473,21 +612,29 @@ class _ReaderScreenState extends State<ReaderScreen>
         _player = controller;
         _duration = controller!.value.duration;
         _position = target;
-        _isLoading = false;
       });
 
       final transcriptUri = chapter.transcriptUri;
-      if (transcriptUri != null) {
-        final source = Platform.isAndroid && transcriptUri.scheme == 'content'
-            ? await _bookFilesChannel.invokeMethod<String>(
-                'readText',
-                {'uri': transcriptUri.toString()},
-              )
-            : await File(transcriptUri.toFilePath()).readAsString();
-        if (source != null) await _loadTranscript(source);
+      try {
+        if (transcriptUri != null) {
+          final source = Platform.isAndroid && transcriptUri.scheme == 'content'
+              ? await _bookFilesChannel.invokeMethod<String>(
+                  'readText',
+                  {'uri': transcriptUri.toString()},
+                )
+              : await File(transcriptUri.toFilePath()).readAsString();
+          if (source != null) await _loadTranscript(source);
+        }
+      } catch (error) {
+        _showError(
+            'Could not read the transcript. You can attach another SRT. $error');
       }
+      if (!mounted) return;
+      setState(() => _isLoading = false);
+      _scrollToActiveLine(returning: true);
+      _watchPlayer(controller);
       _startPositionUpdates();
-      if (autoplay) await controller.play();
+      if (autoplay && !_sleepExpired) await controller.play();
       await _saveBookProgress();
     } catch (error) {
       await controller?.dispose();
@@ -500,81 +647,50 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  Future<File> _bookProgressFile() async {
-    final support = await getApplicationSupportDirectory();
-    return File(
-        '${support.path}${Platform.pathSeparator}audiobook_progress.json');
+  Future<void> _persistLibrary() async {
+    try {
+      await _library.save(_progressFile);
+    } catch (error) {
+      _showError('Could not save My Library. Check available storage. $error');
+    }
   }
 
   Future<void> _saveBookProgress() async {
-    if (_bookChapters.isEmpty || _bookFolderUri == null) return;
-    try {
-      final file = await _bookProgressFile();
-      await file.parent.create(recursive: true);
-      final playerPosition = _player?.value.position ?? _position;
-      final payload = <String, Object?>{
-        'folderUri': _bookFolderUri,
-        'folderPath': _bookFolderPath,
-        'folderBookmark': _bookFolderBookmark,
-        'title': _bookTitle,
-        'chapterIndex': _bookChapterIndex,
-        'positionMs': playerPosition.inMilliseconds,
-        'chapters': _bookChapters.map((chapter) => chapter.toJson()).toList(),
-      };
-      final temporary = File('${file.path}.tmp');
-      await temporary.writeAsString(jsonEncode(payload), flush: true);
-      await temporary.rename(file.path);
-    } catch (error) {
-      debugPrint('Could not save audiobook progress: $error');
+    final book = _book;
+    final player = _player;
+    if (book == null ||
+        player == null ||
+        !player.value.isInitialized ||
+        _library.books[book.folder] != book) {
+      return;
     }
+    book.chapterIndex = _bookChapterIndex;
+    book.positionMs = player.value.position.inMilliseconds;
+    book.durationMs = player.value.duration.inMilliseconds;
+    await _persistLibrary();
   }
 
   Future<void> _restoreBookProgress() async {
     try {
-      final file = await _bookProgressFile();
-      if (!await file.exists()) return;
-      final data = jsonDecode(await file.readAsString());
-      if (data is! Map<String, dynamic> || data['chapters'] is! List) return;
-      final chapters = (data['chapters'] as List)
-          .whereType<Map<String, dynamic>>()
-          .map(BookChapter.fromJson)
-          .toList();
-      if (chapters.isEmpty) return;
-      var folderPath = data['folderPath'] as String?;
-      final bookmark = data['folderBookmark'] as String?;
-      if (Platform.isMacOS && bookmark != null) {
-        folderPath = await _screenAwakeChannel.invokeMethod<String>(
-          'activateBookFolderBookmark',
-          {'bookmark': bookmark},
-        );
-      }
-      if (!mounted) return;
-      setState(() {
-        _bookFolderUri = data['folderUri'] as String?;
-        _bookFolderPath = folderPath;
-        _bookFolderBookmark = bookmark;
-        _bookTitle = data['title'] as String? ?? 'Audiobook';
-        _bookChapterIndex = (data['chapterIndex'] as int? ?? 0)
-            .clamp(0, chapters.length - 1)
-            .toInt();
-        _bookChapters
-          ..clear()
-          ..addAll(chapters);
-        _isLoading = true;
-      });
-      _startBookAutosaveTimer();
-      await _openBookChapter(
-        _bookChapterIndex,
-        resumePositionMs: data['positionMs'] as int? ?? 0,
-        autoplay: false,
-        saveCurrent: false,
-      );
+      final support = await getApplicationSupportDirectory();
+      _progressFile = File('${support.path}/audiobook_progress.json');
+      _transcriptRoot = Directory('${support.path}/BookTranscripts');
+      if (!await _progressFile.exists()) return;
+      _library = AudiobookLibrary.decode(await _progressFile.readAsString());
+      final book = _library.books[_library.active];
+      if (book != null && mounted) await _openLibraryBook(previous: book);
     } catch (error) {
-      if (mounted) {
-        _showError(
-            'Could not restore the audiobook. Reopen its folder to continue: $error');
-      }
+      _libraryReadFailed = true;
+      _showError(
+          'Could not read My Library. Saved progress was left unchanged. $error');
+    } finally {
+      if (mounted) setState(() => _isLoading = false);
     }
+  }
+
+  Future<Directory> _newTranscriptDirectory() async {
+    await _transcriptRoot.create(recursive: true);
+    return _transcriptRoot.createTemp('chapter-');
   }
 
   void _startBookAutosaveTimer() {
@@ -587,11 +703,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   Future<void> _attachBookTranscript(PlatformFile selectedFile) async {
     try {
-      final support = await getApplicationSupportDirectory();
-      final transcriptDirectory = Directory(
-        '${support.path}${Platform.pathSeparator}BookTranscripts',
-      );
-      await transcriptDirectory.create(recursive: true);
+      final transcriptDirectory = await _newTranscriptDirectory();
       final safeName =
           selectedFile.name.replaceAll(RegExp(r'[^A-Za-z0-9._-]'), '_');
       final chapter = _bookChapters[_bookChapterIndex];
@@ -639,6 +751,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         return;
       }
       _handledChapterEndIndex = index;
+      if (index + 1 == _bookChapters.length) _book!.completed = true;
       unawaited(_saveBookProgress());
       if (index + 1 >= _bookChapters.length) return;
       final proceed =
@@ -723,9 +836,10 @@ class _ReaderScreenState extends State<ReaderScreen>
       _lineIndex = 0;
       _error = null;
     });
+    _indexSentences();
     if (_positionTimer?.isActive == true) _startPositionUpdates();
     _syncToPosition(_position);
-    _scrollToActiveLine();
+    if (!_isLoading) _scrollToActiveLine();
   }
 
   Future<void> _generateTranscript() async {
@@ -777,11 +891,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _temporaryTranscriptFile = result;
       final source = await result.readAsString();
       if (_bookChapters.isNotEmpty) {
-        final support = await getApplicationSupportDirectory();
-        final directory = Directory(
-          '${support.path}${Platform.pathSeparator}BookTranscripts',
-        );
-        await directory.create(recursive: true);
+        final directory = await _newTranscriptDirectory();
         final mediaStem = _bookChapters[_bookChapterIndex].title;
         final savedTranscript = File(
           '${directory.path}${Platform.pathSeparator}${mediaStem}_color.srt',
@@ -935,10 +1045,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   String get _currentDocumentKey {
     if (_bookChapters.isNotEmpty && _bookChapterIndex < _bookChapters.length) {
       final chapter = _bookChapters[_bookChapterIndex];
-      final bookKey = _bookFolderUri?.toString() ??
-          _bookFolderPath ??
-          _bookTitle ??
-          'audiobook';
+      final bookKey = _book!.documentKey;
       return 'book:$bookKey:${chapter.mediaName}';
     }
     return 'media:${_mediaName ?? _mediaPath ?? 'untitled'}';
@@ -1019,6 +1126,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final keepReadHighlighted = preferences['keepReadLinesHighlighted'];
       final currentLineFontSize = preferences['currentLineFontSize'];
       final matchTranscriptLineSizes = preferences['matchTranscriptLineSizes'];
+      final savedThemes = preferences['themes'];
       final justifyText = preferences['justifyText'];
       final hideSpokenWords = preferences['hideSpokenWords'];
       final keepAudioPlayingInBackground =
@@ -1050,6 +1158,12 @@ class _ReaderScreenState extends State<ReaderScreen>
           _currentLineFontSize =
               currentLineFontSize.toDouble().clamp(20, 48).toDouble();
         }
+        if (savedThemes is Map) {
+          for (final item in savedThemes.entries) {
+            final theme = ReadingTheme.parse(item.value);
+            if (theme != null && item.key is String) _themes[item.key] = theme;
+          }
+        }
         if (justifyText is bool) _justifyText = justifyText;
         if (matchTranscriptLineSizes is bool) {
           _matchTranscriptLineSizes = matchTranscriptLineSizes;
@@ -1079,6 +1193,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           'currentLineFontSize': _currentLineFontSize,
           'matchTranscriptLineSizes': _matchTranscriptLineSizes,
           'justifyText': _justifyText,
+          'themes': _themes,
           'hideSpokenWords': _hideSpokenWords,
           'keepAudioPlayingInBackground': _keepAudioPlayingInBackground,
         }),
@@ -1090,458 +1205,35 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  Future<void> _openReaderSettings() async {
+  Future<void> _openReaderSettings({bool showThemes = false}) async {
     final originalSyncOffsetMs = _transcriptSyncOffsetMs;
-    final settings = await showDialog<_ReaderSettings>(
+    final settings = await showDialog<ReadingSettings>(
       context: context,
       barrierColor: Colors.transparent,
-      builder: (dialogContext) {
-        var model = _model;
-        var language = _language;
-        var highlightColor = _highlightColor;
-        var maxWordsPerLine = _maxWordsPerLine;
-        var backgroundColor = _backgroundColor;
-        var previousLineColor = _previousLineColor;
-        var currentLineColor = _currentLineColor;
-        var futureLineColor = _futureLineColor;
-        var syncOffsetMs = _transcriptSyncOffsetMs;
-        var keepReadLinesHighlighted = _keepReadLinesHighlighted;
-        var currentLineFontSize = _currentLineFontSize;
-        var matchTranscriptLineSizes = _matchTranscriptLineSizes;
-        var justifyText = _justifyText;
-        var hideSpokenWords = _hideSpokenWords;
-        var keepAudioPlayingInBackground = _keepAudioPlayingInBackground;
-        var previewMode = false;
-        final formKey = GlobalKey<FormState>();
-        final isMacOS = Platform.isMacOS;
-        return StatefulBuilder(
-          builder: (context, setDialogState) => previewMode
-              ? Align(
-                  alignment: Alignment.topCenter,
-                  child: SafeArea(
-                    child: Material(
-                      elevation: 12,
-                      color: Theme.of(context).colorScheme.surface,
-                      borderRadius: BorderRadius.circular(20),
-                      child: ConstrainedBox(
-                        constraints: BoxConstraints(
-                          maxWidth: MediaQuery.sizeOf(context).width - 24,
-                        ),
-                        child: Padding(
-                          padding: const EdgeInsets.symmetric(
-                            horizontal: 8,
-                            vertical: 6,
-                          ),
-                          child: Column(
-                            mainAxisSize: MainAxisSize.min,
-                            children: [
-                              Row(
-                                children: [
-                                  IconButton(
-                                    tooltip: 'Restore reading settings',
-                                    onPressed: () => setDialogState(
-                                      () => previewMode = false,
-                                    ),
-                                    icon: const Icon(Icons.tune),
-                                  ),
-                                  Expanded(
-                                    child: CompactTimingControl(
-                                      offsetMs: syncOffsetMs,
-                                      onChanged: (offset) {
-                                        setDialogState(
-                                            () => syncOffsetMs = offset);
-                                        _previewTranscriptSyncOffset(offset);
-                                      },
-                                    ),
-                                  ),
-                                ],
-                              ),
-                              Row(
-                                children: [
-                                  Text(_formatSyncOffset(syncOffsetMs)),
-                                  const SizedBox(width: 8),
-                                  Expanded(
-                                    child: Text(
-                                      _syncPreviewLabel(syncOffsetMs),
-                                      maxLines: 1,
-                                      overflow: TextOverflow.ellipsis,
-                                      style:
-                                          Theme.of(context).textTheme.bodySmall,
-                                    ),
-                                  ),
-                                  IconButton(
-                                    tooltip: 'Cancel settings',
-                                    onPressed: () =>
-                                        Navigator.pop(dialogContext),
-                                    icon: const Icon(Icons.close),
-                                  ),
-                                  IconButton.filledTonal(
-                                    tooltip: 'Save settings',
-                                    onPressed: () => Navigator.pop(
-                                      dialogContext,
-                                      _ReaderSettings(
-                                        model: model,
-                                        language: language,
-                                        highlightColor: highlightColor,
-                                        maxWordsPerLine: maxWordsPerLine,
-                                        backgroundColor: backgroundColor,
-                                        previousLineColor: previousLineColor,
-                                        currentLineColor: currentLineColor,
-                                        futureLineColor: futureLineColor,
-                                        transcriptSyncOffsetMs: syncOffsetMs,
-                                        keepReadLinesHighlighted:
-                                            keepReadLinesHighlighted,
-                                        currentLineFontSize:
-                                            currentLineFontSize,
-                                        matchTranscriptLineSizes:
-                                            matchTranscriptLineSizes,
-                                        justifyText: justifyText,
-                                        hideSpokenWords: hideSpokenWords,
-                                        keepAudioPlayingInBackground:
-                                            keepAudioPlayingInBackground,
-                                      ),
-                                    ),
-                                    icon: const Icon(Icons.check),
-                                  ),
-                                ],
-                              ),
-                            ],
-                          ),
-                        ),
-                      ),
-                    ),
-                  ),
-                )
-              : AlertDialog(
-                  title: Row(
-                    children: [
-                      Expanded(
-                        child: Text(
-                            isMacOS ? 'Reading settings' : 'Reading colors'),
-                      ),
-                      IconButton(
-                        tooltip: 'Minimize settings to preview transcript',
-                        onPressed: () =>
-                            setDialogState(() => previewMode = true),
-                        icon: const Icon(Icons.circle_outlined),
-                      ),
-                    ],
-                  ),
-                  content: SizedBox(
-                    width: MediaQuery.sizeOf(context).width < 500
-                        ? MediaQuery.sizeOf(context).width - 64
-                        : 420,
-                    child: Form(
-                      key: formKey,
-                      child: SingleChildScrollView(
-                        child: Column(
-                          mainAxisSize: MainAxisSize.min,
-                          crossAxisAlignment: CrossAxisAlignment.stretch,
-                          children: [
-                            if (isMacOS) ...[
-                              const Text(
-                                'Transcription runs with the helper bundled in this app. '
-                                'Model weights download on first use and are stored in the '
-                                'app’s Application Support folder.',
-                              ),
-                              const SizedBox(height: 14),
-                              DropdownButtonFormField<String>(
-                                initialValue: model,
-                                decoration: const InputDecoration(
-                                    labelText: 'Whisper model'),
-                                items: const [
-                                  'tiny',
-                                  'base',
-                                  'small',
-                                  'medium',
-                                  'large'
-                                ]
-                                    .map((value) => DropdownMenuItem(
-                                          value: value,
-                                          child: Text(value),
-                                        ))
-                                    .toList(),
-                                onChanged: (value) {
-                                  if (value != null) {
-                                    setDialogState(() => model = value);
-                                  }
-                                },
-                              ),
-                              TextFormField(
-                                initialValue: language,
-                                decoration: const InputDecoration(
-                                  labelText: 'Language',
-                                  helperText:
-                                      'Use a code such as en, or enter auto for detection.',
-                                ),
-                                onChanged: (value) => language = value,
-                              ),
-                              DropdownButtonFormField<int>(
-                                initialValue: maxWordsPerLine,
-                                decoration: const InputDecoration(
-                                    labelText: 'Maximum words per line'),
-                                items: List.generate(12, (index) => index + 1)
-                                    .map((value) => DropdownMenuItem(
-                                          value: value,
-                                          child: Text('$value words'),
-                                        ))
-                                    .toList(),
-                                onChanged: (value) {
-                                  if (value != null) {
-                                    setDialogState(
-                                        () => maxWordsPerLine = value);
-                                  }
-                                },
-                              ),
-                            ],
-                            Text(
-                              'Highlight timing  ${_formatSyncOffset(syncOffsetMs)}',
-                              style: Theme.of(context).textTheme.titleSmall,
-                            ),
-                            Slider(
-                              min: -10000,
-                              max: 10000,
-                              divisions: 200,
-                              value: syncOffsetMs.toDouble(),
-                              label: _formatSyncOffset(syncOffsetMs),
-                              onChanged: (value) {
-                                final offset = value.round();
-                                setDialogState(() => syncOffsetMs = offset);
-                                _previewTranscriptSyncOffset(offset);
-                              },
-                            ),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.spaceBetween,
-                              children: [
-                                const Text('−10,000 ms'),
-                                TextButton(
-                                  onPressed: () {
-                                    setDialogState(() => syncOffsetMs = 0);
-                                    _previewTranscriptSyncOffset(0);
-                                  },
-                                  child: const Text('Reset'),
-                                ),
-                                const Text('+10,000 ms'),
-                              ],
-                            ),
-                            Row(
-                              mainAxisAlignment: MainAxisAlignment.center,
-                              children: [
-                                IconButton(
-                                  tooltip: 'Delay highlight by 5 ms',
-                                  onPressed: syncOffsetMs <= -10000
-                                      ? null
-                                      : () {
-                                          final offset = (syncOffsetMs - 5)
-                                              .clamp(-10000, 10000);
-                                          setDialogState(
-                                              () => syncOffsetMs = offset);
-                                          _previewTranscriptSyncOffset(offset);
-                                        },
-                                  icon: const Icon(Icons.remove),
-                                ),
-                                Text(_formatSyncOffset(syncOffsetMs)),
-                                IconButton(
-                                  tooltip: 'Advance highlight by 5 ms',
-                                  onPressed: syncOffsetMs >= 10000
-                                      ? null
-                                      : () {
-                                          final offset = (syncOffsetMs + 5)
-                                              .clamp(-10000, 10000);
-                                          setDialogState(
-                                              () => syncOffsetMs = offset);
-                                          _previewTranscriptSyncOffset(offset);
-                                        },
-                                  icon: const Icon(Icons.add),
-                                ),
-                              ],
-                            ),
-                            const Padding(
-                              padding: EdgeInsets.only(bottom: 8),
-                              child: Text(
-                                'Increase if speech leads the highlight; decrease if the highlight leads.',
-                              ),
-                            ),
-                            Builder(
-                              builder: (context) {
-                                return Text(
-                                  _syncPreviewLabel(syncOffsetMs),
-                                  maxLines: 2,
-                                  overflow: TextOverflow.ellipsis,
-                                  style: Theme.of(context).textTheme.bodySmall,
-                                );
-                              },
-                            ),
-                            const Divider(height: 24),
-                            Text(
-                              'Text size  ${currentLineFontSize.round()}',
-                              style: Theme.of(context).textTheme.titleSmall,
-                            ),
-                            const Text(
-                              'Sets the spoken line size; other lines scale with it.',
-                              style: TextStyle(fontSize: 12),
-                            ),
-                            Slider(
-                              min: 20,
-                              max: 48,
-                              divisions: 28,
-                              value: currentLineFontSize,
-                              label: currentLineFontSize.round().toString(),
-                              onChanged: (value) => setDialogState(
-                                () => currentLineFontSize = value,
-                              ),
-                            ),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text(
-                                  'Match current and future line sizes'),
-                              value: matchTranscriptLineSizes,
-                              onChanged: (value) => setDialogState(
-                                () => matchTranscriptLineSizes = value,
-                              ),
-                            ),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Justify wrapped lines'),
-                              subtitle: const Text(
-                                  'Space words to fill the width except on the last line.'),
-                              value: justifyText,
-                              onChanged: (value) =>
-                                  setDialogState(() => justifyText = value),
-                            ),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text(
-                                  'Keep audio playing in the background'),
-                              subtitle: const Text(
-                                'When off, playback pauses while the app is backgrounded and resumes when you return.',
-                              ),
-                              value: keepAudioPlayingInBackground,
-                              onChanged: (value) => setDialogState(
-                                () => keepAudioPlayingInBackground = value,
-                              ),
-                            ),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text('Remove spoken-word coloring'),
-                              subtitle: const Text(
-                                  'Keep completed words in the current-line color.'),
-                              value: hideSpokenWords,
-                              onChanged: (value) => setDialogState(
-                                () => hideSpokenWords = value,
-                              ),
-                            ),
-                            SwitchListTile(
-                              contentPadding: EdgeInsets.zero,
-                              title: const Text(
-                                'Keep read lines in spoken-word color',
-                              ),
-                              subtitle: const Text(
-                                'Color completed lines; the active word is controlled above.',
-                              ),
-                              value: keepReadLinesHighlighted,
-                              onChanged: (value) => setDialogState(
-                                () => keepReadLinesHighlighted = value,
-                              ),
-                            ),
-                            const Divider(height: 24),
-                            _colorSettingField(
-                              context: context,
-                              key: const ValueKey('background-color'),
-                              label: 'Background color',
-                              value: backgroundColor,
-                              onChanged: (value) =>
-                                  setDialogState(() => backgroundColor = value),
-                            ),
-                            _colorSettingField(
-                              context: context,
-                              key: const ValueKey('previous-line-color'),
-                              label: 'Previous lines',
-                              value: previousLineColor,
-                              onChanged: (value) => setDialogState(
-                                  () => previousLineColor = value),
-                            ),
-                            _colorSettingField(
-                              context: context,
-                              key: const ValueKey('current-line-color'),
-                              label: 'Current line',
-                              value: currentLineColor,
-                              onChanged: (value) => setDialogState(
-                                  () => currentLineColor = value),
-                            ),
-                            _colorSettingField(
-                              context: context,
-                              key: const ValueKey('future-line-color'),
-                              label: 'Future lines',
-                              value: futureLineColor,
-                              onChanged: (value) =>
-                                  setDialogState(() => futureLineColor = value),
-                            ),
-                            _colorSettingField(
-                              context: context,
-                              key: const ValueKey('word-highlight-color'),
-                              label: isMacOS
-                                  ? 'Spoken word / SRT highlight'
-                                  : 'Spoken word',
-                              value: highlightColor,
-                              onChanged: (value) =>
-                                  setDialogState(() => highlightColor = value),
-                            ),
-                            const SizedBox(height: 12),
-                            _buildColorPreview(
-                              backgroundColor: backgroundColor,
-                              previousLineColor: previousLineColor,
-                              currentLineColor: currentLineColor,
-                              futureLineColor: futureLineColor,
-                              highlightColor: highlightColor,
-                              currentLineFontSize: currentLineFontSize,
-                              matchTranscriptLineSizes:
-                                  matchTranscriptLineSizes,
-                              keepReadLinesHighlighted:
-                                  keepReadLinesHighlighted,
-                              justifyText: justifyText,
-                              hideSpokenWords: hideSpokenWords,
-                            ),
-                          ],
-                        ),
-                      ),
-                    ),
-                  ),
-                  actions: [
-                    TextButton(
-                      onPressed: () => Navigator.pop(dialogContext),
-                      child: const Text('Cancel'),
-                    ),
-                    FilledButton(
-                      onPressed: () {
-                        Navigator.pop(
-                          dialogContext,
-                          _ReaderSettings(
-                            model: model,
-                            language: language,
-                            highlightColor: highlightColor,
-                            maxWordsPerLine: maxWordsPerLine,
-                            backgroundColor: backgroundColor,
-                            previousLineColor: previousLineColor,
-                            currentLineColor: currentLineColor,
-                            futureLineColor: futureLineColor,
-                            transcriptSyncOffsetMs: syncOffsetMs,
-                            keepReadLinesHighlighted: keepReadLinesHighlighted,
-                            currentLineFontSize: currentLineFontSize,
-                            matchTranscriptLineSizes: matchTranscriptLineSizes,
-                            justifyText: justifyText,
-                            hideSpokenWords: hideSpokenWords,
-                            keepAudioPlayingInBackground:
-                                keepAudioPlayingInBackground,
-                          ),
-                        );
-                      },
-                      child: const Text('Save settings'),
-                    ),
-                  ],
-                ),
-        );
-      },
+      builder: (_) => ReadingSettingsDialog(
+        initial: ReadingSettings(
+            appearance: ReadingTheme(
+                background: _backgroundColor,
+                previous: _previousLineColor,
+                current: _currentLineColor,
+                future: _futureLineColor,
+                highlight: _highlightColor,
+                size: _currentLineFontSize,
+                matchSizes: _matchTranscriptLineSizes,
+                justify: _justifyText,
+                hideSpoken: _hideSpokenWords,
+                keepRead: _keepReadLinesHighlighted),
+            themes: _themes,
+            offset: originalSyncOffsetMs,
+            backgroundPlayback: _keepAudioPlayingInBackground,
+            model: _model,
+            language: _language,
+            maxWordsPerLine: _maxWordsPerLine),
+        showThemes: showThemes,
+        transcription: Platform.isMacOS,
+        onTimingChanged: _previewTranscriptSyncOffset,
+        previewLabel: _syncPreviewLabel,
+      ),
     );
     if (!mounted) return;
     if (settings == null) {
@@ -1553,21 +1245,25 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     setState(() {
+      final appearance = settings.appearance;
+      _themes
+        ..clear()
+        ..addAll(settings.themes);
       _model = settings.model;
       _language = settings.language;
-      _highlightColor = settings.highlightColor;
       _maxWordsPerLine = settings.maxWordsPerLine;
-      _backgroundColor = settings.backgroundColor;
-      _previousLineColor = settings.previousLineColor;
-      _currentLineColor = settings.currentLineColor;
-      _futureLineColor = settings.futureLineColor;
-      _transcriptSyncOffsetMs = settings.transcriptSyncOffsetMs;
-      _keepReadLinesHighlighted = settings.keepReadLinesHighlighted;
-      _currentLineFontSize = settings.currentLineFontSize;
-      _matchTranscriptLineSizes = settings.matchTranscriptLineSizes;
-      _justifyText = settings.justifyText;
-      _hideSpokenWords = settings.hideSpokenWords;
-      _keepAudioPlayingInBackground = settings.keepAudioPlayingInBackground;
+      _highlightColor = appearance.highlight;
+      _backgroundColor = appearance.background;
+      _previousLineColor = appearance.previous;
+      _currentLineColor = appearance.current;
+      _futureLineColor = appearance.future;
+      _transcriptSyncOffsetMs = settings.offset;
+      _keepReadLinesHighlighted = appearance.keepRead;
+      _currentLineFontSize = appearance.size;
+      _matchTranscriptLineSizes = appearance.matchSizes;
+      _justifyText = appearance.justify;
+      _hideSpokenWords = appearance.hideSpoken;
+      _keepAudioPlayingInBackground = settings.backgroundPlayback;
       _syncToPosition(_position);
     });
     _scrollToActiveLine();
@@ -1596,123 +1292,253 @@ class _ReaderScreenState extends State<ReaderScreen>
     return 'Preview: $word · line ${cue.lineIndex + 1}';
   }
 
-  Widget _colorSettingField({
-    required BuildContext context,
-    required Key key,
-    required String label,
-    required String value,
-    required ValueChanged<String> onChanged,
-  }) =>
-      Padding(
-        padding: const EdgeInsets.only(bottom: 8),
-        child: Row(
-          children: [
-            Expanded(child: Text(label)),
-            const SizedBox(width: 8),
-            InkWell(
-              key: key,
-              borderRadius: BorderRadius.circular(22),
-              onTap: () => showColorPalette(context, value, onChanged),
-              child: Container(
-                width: 42,
-                height: 42,
-                decoration: BoxDecoration(
-                  color: _colorFromHex(value),
-                  shape: BoxShape.circle,
-                  border: Border.all(color: Colors.white70, width: 2),
-                ),
-                child: Icon(Icons.palette_outlined,
-                    size: 20,
-                    color: ThemeData.estimateBrightnessForColor(
-                                _colorFromHex(value)) ==
-                            Brightness.dark
-                        ? Colors.white
-                        : Colors.black),
-              ),
-            ),
-          ],
-        ),
+  void _indexSentences() {
+    _pausedSentence = null;
+    final words = _lines.map((l) => l.text.split(RegExp(r'\s+'))).toList();
+    _sentences = groupSentences(_cues.map((cue) {
+      final index = cue.wordIndex;
+      final line = words[cue.lineIndex];
+      final text = index == null
+          ? _lines[cue.lineIndex].text
+          : index < line.length
+              ? line[index]
+              : '';
+      return (
+        text: text,
+        line: cue.lineIndex,
+        start: cue.startMs,
+        end: cue.endMs
       );
-
-  Widget _buildColorPreview({
-    required String backgroundColor,
-    required String previousLineColor,
-    required String currentLineColor,
-    required String futureLineColor,
-    required String highlightColor,
-    required double currentLineFontSize,
-    required bool matchTranscriptLineSizes,
-    required bool justifyText,
-    required bool keepReadLinesHighlighted,
-    required bool hideSpokenWords,
-  }) {
-    Color previewColor(String value, Color fallback) =>
-        _validateColorHex(value) == null ? _colorFromHex(value) : fallback;
-
-    return Container(
-      padding: const EdgeInsets.all(12),
-      decoration: BoxDecoration(
-        color: previewColor(backgroundColor, const Color(0xFFB94F00)),
-        borderRadius: BorderRadius.circular(8),
-      ),
-      child: Column(
-        crossAxisAlignment: CrossAxisAlignment.start,
-        children: [
-          Text(
-            'Previous line',
-            style: TextStyle(
-              fontSize: currentLineFontSize *
-                  (matchTranscriptLineSizes ? 1 : 25 / 31),
-              color: previewColor(
-                keepReadLinesHighlighted ? highlightColor : previousLineColor,
-                Colors.grey,
-              ),
-            ),
-          ),
-          const SizedBox(height: 4),
-          RichText(
-            textAlign: justifyText ? TextAlign.justify : TextAlign.start,
-            text: TextSpan(
-              style: TextStyle(
-                fontSize: currentLineFontSize,
-                color: previewColor(currentLineColor, Colors.white),
-              ),
-              children: [
-                TextSpan(
-                  text: 'Read words with ',
-                  style: TextStyle(
-                    color: previewColor(
-                      hideSpokenWords ? currentLineColor : highlightColor,
-                      Colors.white,
-                    ),
-                  ),
-                ),
-                TextSpan(
-                  text: 'spoken word',
-                  style: TextStyle(
-                    fontSize: currentLineFontSize,
-                    color: previewColor(
-                      hideSpokenWords ? currentLineColor : highlightColor,
-                      Colors.greenAccent,
-                    ),
-                  ),
-                ),
-              ],
-            ),
-          ),
-          const SizedBox(height: 4),
-          Text(
-            'Future line',
-            style: TextStyle(
-              fontSize: currentLineFontSize *
-                  (matchTranscriptLineSizes ? 1 : 25 / 31),
-              color: previewColor(futureLineColor, Colors.black),
-            ),
-          ),
-        ],
-      ),
-    );
+    }).toList());
   }
+
+  Future<void> _repeatSentence() async {
+    final player = _player;
+    if (player == null || _sentences.isEmpty) return;
+    if (player.value.isPlaying) await _refreshPosition(force: true);
+    if (!mounted || player != _player) return;
+    final sentence = _pausedSentence ??
+        sentenceAt(
+            _sentences, _position.inMilliseconds + _transcriptSyncOffsetMs);
+    if (sentence != null) {
+      await _seekToCue(_cues[sentence.first], autoplay: true);
+    }
+  }
+
+  Future<void> _pauseForSentence(VideoPlayerController player) async {
+    try {
+      await player.pause();
+      if (!mounted || player != _player) return;
+      await _refreshPosition(force: true);
+      if (!mounted || player != _player) return;
+      setState(() {});
+      unawaited(_saveBookProgress());
+    } catch (_) {
+      _pausedSentence = null;
+      _showError('Could not pause at the end of this sentence.');
+    }
+  }
+
+  void _toggleFocus() {
+    setState(() => _focusMode = !_focusMode);
+    _scrollToActiveLine(returning: true);
+  }
+
+  Future<void> _chooseTimer() async {
+    final minutes = await chooseSleepTimer(
+        context, _sleepDeadline?.difference(DateTime.now()));
+    if (!mounted || minutes == null) return;
+    _sleepTimer?.cancel();
+    final delay = Duration(minutes: minutes);
+    setState(() {
+      _sleepDeadline = minutes == 0 ? null : DateTime.now().add(delay);
+      _sleepExpired = false;
+    });
+    if (minutes > 0) _sleepTimer = Timer(delay, _expireSleepTimer);
+    _notify(minutes == 0
+        ? 'Sleep timer off'
+        : 'Sleep timer set for $minutes minutes');
+  }
+
+  Future<void> _expireSleepTimer() async {
+    if (!mounted || _sleepDeadline == null) return;
+    _sleepTimer?.cancel();
+    _wasPlayingBeforeBackground = false;
+    _sleepExpired = true;
+    setState(() => _sleepDeadline = null);
+    try {
+      await _player?.pause();
+      await _refreshPosition(force: true);
+      await _saveBookProgress();
+      _notify('Sleep timer ended');
+    } catch (_) {
+      _showError('The sleep timer could not pause playback.');
+    }
+  }
+
+  void _notify(String text) {
+    if (!mounted) return;
+    ScaffoldMessenger.of(context)
+      ..hideCurrentSnackBar()
+      ..showSnackBar(SnackBar(
+          content: Text(text),
+          duration: const Duration(seconds: 2),
+          behavior: SnackBarBehavior.floating,
+          margin: EdgeInsets.fromLTRB(12, 0, 12, _focusMode ? 56 : 108)));
+  }
+
+  Future<bool> _loadJournal() async {
+    try {
+      await _journal.load();
+      return true;
+    } catch (_) {
+      _showError(
+          'Could not load the vocabulary notebook and reading statistics. Existing data was left intact.');
+      return false;
+    }
+  }
+
+  Future<bool> _canOpenJournal() async {
+    final ready = await _journalReady;
+    if (!ready) {
+      _showError(
+          'Reading data is unavailable. Check storage and reopen the app.');
+    }
+    return ready && mounted;
+  }
+
+  Future<bool> _saveJournal() async {
+    if (!await _journalReady) return false;
+    try {
+      await _journal.save();
+      return true;
+    } catch (_) {
+      _showError('Could not save reading data. Check available storage.');
+      return false;
+    }
+  }
+
+  void _watchPlayer(VideoPlayerController player) {
+    player.addListener(_trackListening);
+    _journalTimer?.cancel();
+    _journalTimer = Timer.periodic(const Duration(seconds: 30), (_) {
+      if (_journal.running) unawaited(_saveJournal());
+    });
+    _trackListening();
+  }
+
+  void _trackListening() {
+    final value = _player?.value;
+    if (value != null &&
+        value.isPlaying &&
+        !value.isBuffering &&
+        !value.isCompleted) {
+      _journal.track(true);
+    } else {
+      _stopListening();
+    }
+  }
+
+  void _stopListening() {
+    if (!_journal.running) return;
+    _journal.track(false);
+    unawaited(_saveJournal());
+  }
+
+  Future<void> _addVocabulary(String word, TranscriptCue cue,
+      TranscriptLine line, Definition? entry) async {
+    if (!await _canOpenJournal()) return;
+    final sentence = sentenceAt(_sentences, cue.startMs)?.text ?? line.text;
+    final source = _mediaName ?? 'Transcript';
+    final words = _journal.words;
+    final index = words.indexWhere(
+        (e) => e.word == word && e.sentence == sentence && e.source == source);
+    if (index >= 0 && (entry == null || words[index].meaning != null)) {
+      _notify('Already saved in your notebook');
+      return;
+    }
+    final item = VocabularyEntry(
+        word: word,
+        sentence: sentence,
+        source: source,
+        meaning: entry?.meaning,
+        ipa: entry?.ipa,
+        part: entry?.part);
+    final old = index < 0 ? null : words.removeAt(index);
+    words.insert(0, item);
+    if (await _saveJournal()) {
+      _notify('Saved $word to your notebook');
+    } else {
+      words.remove(item);
+      if (old != null) words.insert(index, old);
+    }
+  }
+
+  Future<void> _openNotebook() async {
+    if (!await _canOpenJournal() || !mounted) return;
+    final draft = await editNotebook(context, _journal.words);
+    if (draft == null || !mounted) return;
+    final original = [..._journal.words];
+    _journal.words
+      ..clear()
+      ..addAll(draft);
+    if (!await _saveJournal()) {
+      _journal.words
+        ..clear()
+        ..addAll(original);
+    }
+  }
+
+  Widget _repeatButton() => IconButton(
+      tooltip: 'Repeat current sentence',
+      onPressed: _sentences.isEmpty || _player == null ? null : _repeatSentence,
+      icon: const Icon(Icons.replay));
+
+  Widget _toolsMenu() => PopupMenuButton<String>(
+      tooltip: 'Reading tools',
+      icon: Icon(_sentencePause ? Icons.pause_circle : Icons.menu),
+      onSelected: (action) async {
+        switch (action) {
+          case 'sentence':
+            setState(() {
+              _sentencePause = !_sentencePause;
+              _pausedSentence = null;
+              _syncToPosition(_position);
+            });
+            _notify(_sentencePause
+                ? 'Pauses after each sentence. Press Play to continue.'
+                : 'Sentence pause off');
+          case 'focus':
+            _toggleFocus();
+          case 'notebook':
+            await _openNotebook();
+          case 'stats':
+            if (await _canOpenJournal() && mounted) {
+              await showStatistics(context, _journal);
+            }
+          case 'themes':
+            await _openReaderSettings(showThemes: true);
+        }
+      },
+      itemBuilder: (_) => [
+            CheckedPopupMenuItem(
+                value: 'sentence',
+                checked: _sentencePause,
+                enabled: _sentences.length > 1,
+                child: const Text('Pause after each sentence')),
+            PopupMenuItem(
+                value: 'focus',
+                enabled: _lines.isNotEmpty && _player != null,
+                child: const Text('Focus mode')),
+            const PopupMenuItem(
+                value: 'notebook', child: Text('Vocabulary notebook')),
+            PopupMenuItem(
+                value: 'themes',
+                enabled: !_isTranscribing,
+                child: const Text('Reading themes')),
+            const PopupMenuItem(
+                value: 'stats', child: Text('Reading statistics')),
+          ]);
 
   void _startPositionUpdates() {
     _positionTimer?.cancel();
@@ -1777,6 +1603,26 @@ class _ReaderScreenState extends State<ReaderScreen>
         _handledChapterEndIndex = null;
       }
     }
+    if (finished &&
+        _bookChapters.isNotEmpty &&
+        _journal.chapters.add(_currentDocumentKey)) {
+      unawaited(_saveJournal());
+    }
+    if (!force &&
+        _sentencePause &&
+        current.isPlaying &&
+        next > _position &&
+        _sentences.isNotEmpty) {
+      final before = _position.inMilliseconds + _transcriptSyncOffsetMs;
+      final sentence = sentenceAt(_sentences, before)!;
+      if (sentence != _sentences.last &&
+          before < sentence.end &&
+          next.inMilliseconds + _transcriptSyncOffsetMs >= sentence.end) {
+        _pausedSentence = sentence;
+        await _pauseForSentence(player);
+        return;
+      }
+    }
     if (force || next != _position) {
       final previousLine = _lineIndex;
       final previousCue = _activeCue;
@@ -1806,7 +1652,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _syncToPosition(Duration position) {
     if (_cues.isEmpty) return;
-    final milliseconds = position.inMilliseconds + _transcriptSyncOffsetMs;
+    final milliseconds = _displayTime(position);
     final focus = _focusWord;
     if (focus != null && milliseconds >= focus.endMs) {
       _focusWord = null;
@@ -1873,6 +1719,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       {TranscriptCue? focusWord, bool? autoplay}) async {
     final player = _player;
     if (player == null || _seekingPassage || _isScrubbingTimeline) return;
+    _pausedSentence = null;
+    _sleepExpired = false;
     final offset = _transcriptSyncOffsetMs;
     final duration = player.value.duration;
     final target = cuePlaybackPosition(start, offset);
@@ -1945,6 +1793,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         _scrollToActiveLine();
       }
       if (shouldPlay &&
+          !_sleepExpired &&
           (_keepAudioPlayingInBackground ||
               WidgetsBinding.instance.lifecycleState ==
                   AppLifecycleState.resumed)) {
@@ -2014,6 +1863,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       await _refreshPosition(force: true);
       await _saveBookProgress();
     } else {
+      _pausedSentence = null;
+      _sleepExpired = false;
       setState(() => _followPlayback = true);
       await player.play();
       await _refreshPosition(force: true);
@@ -2024,6 +1875,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _seekBy(int seconds) async {
     final player = _player;
     if (player == null || _seekingPassage || _isScrubbingTimeline) return;
+    _pausedSentence = null;
     final resume = player.value.isPlaying;
     _positionReads.invalidate();
     _scrollRequestId++;
@@ -2075,6 +1927,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     final lineBeforeRestart = _lineIndex;
     // video_player restarts from zero if play() is called at the end.
     if (resume &&
+        !_sleepExpired &&
         target < player.value.duration &&
         actual < player.value.duration &&
         (_keepAudioPlayingInBackground ||
@@ -2122,6 +1975,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
     _positionReads.invalidate();
     _focusWord = null;
+    _pausedSentence = null;
     _wasPlayingBeforeTimelineScrub = player.value.isPlaying;
     setState(() {
       _isScrubbingTimeline = true;
@@ -2180,7 +2034,12 @@ class _ReaderScreenState extends State<ReaderScreen>
     _positionReads.invalidate();
     _focusWord = null;
     _scrollRequestId++;
+    _journalTimer?.cancel();
+    _stopListening();
+    _pausedSentence = null;
+    _sentences = [];
     final old = _player;
+    old?.removeListener(_trackListening);
     _player = null;
     await old?.dispose();
     final temporaryFile = _temporaryMediaFile;
@@ -2242,20 +2101,10 @@ class _ReaderScreenState extends State<ReaderScreen>
         'Details: $error';
   }
 
-  String _formatTime(Duration duration) {
-    final seconds = duration.inSeconds;
-    final hours = seconds ~/ 3600;
-    final minutes = (seconds % 3600) ~/ 60;
-    final remaining = seconds % 60;
-    if (hours > 0) {
-      return '$hours:${minutes.toString().padLeft(2, '0')}:${remaining.toString().padLeft(2, '0')}';
-    }
-    return '$minutes:${remaining.toString().padLeft(2, '0')}';
-  }
-
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _sleepTimer?.cancel();
     unawaited(_setScreenAwake(false));
     _positionTimer?.cancel();
     _bookAutosaveTimer?.cancel();
@@ -2278,13 +2127,13 @@ class _ReaderScreenState extends State<ReaderScreen>
             .toDouble();
 
     return AbsorbPointer(
-        absorbing: _seekingPassage,
+        absorbing: _seekingPassage || _isLoading,
         child: Scaffold(
           backgroundColor: _colorFromHex(_backgroundColor),
           body: SafeArea(
             child: Column(
               children: [
-                _buildHeader(progress),
+                if (!_focusMode) _buildHeader(progress),
                 if (player != null)
                   SizedBox(
                     width: 1,
@@ -2293,7 +2142,23 @@ class _ReaderScreenState extends State<ReaderScreen>
                   ),
                 Expanded(child: _buildTranscript(activeCue)),
                 if (_error != null) _buildError(_error!),
-                _buildControls(),
+                if (_focusMode)
+                  Row(mainAxisAlignment: MainAxisAlignment.center, children: [
+                    IconButton(
+                        tooltip: 'Exit focus mode',
+                        onPressed: _toggleFocus,
+                        icon: const Icon(Icons.fullscreen_exit)),
+                    IconButton(
+                        tooltip:
+                            player?.value.isPlaying == true ? 'Pause' : 'Play',
+                        onPressed: _togglePlayback,
+                        icon: Icon(player?.value.isPlaying == true
+                            ? Icons.pause
+                            : Icons.play_arrow)),
+                    _repeatButton(),
+                  ])
+                else
+                  _buildControls(),
               ],
             ),
           ),
@@ -2307,7 +2172,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         children: [
           Row(
             children: [
-              const Icon(Icons.graphic_eq, size: 26),
+              _toolsMenu(),
               const SizedBox(width: 10),
               Expanded(
                 child: Text(
@@ -2322,6 +2187,7 @@ class _ReaderScreenState extends State<ReaderScreen>
               ),
               if (_bookChapters.isNotEmpty)
                 PopupMenuButton<int>(
+                  enabled: !_isLoading && !_isTranscribing,
                   tooltip: 'Choose chapter',
                   initialValue: _bookChapterIndex,
                   onSelected: (index) => _openBookChapter(index),
@@ -2339,10 +2205,9 @@ class _ReaderScreenState extends State<ReaderScreen>
                   icon: const Icon(Icons.menu_book),
                 ),
               IconButton(
-                tooltip: 'Choose audiobook folder',
-                onPressed:
-                    _isLoading || _isTranscribing ? null : _pickBookFolder,
-                icon: const Icon(Icons.library_add),
+                tooltip: 'My Library',
+                onPressed: _isLoading || _isTranscribing ? null : _showLibrary,
+                icon: const Icon(Icons.local_library_outlined),
               ),
               IconButton(
                 tooltip: 'Choose audio or video',
@@ -2421,7 +2286,7 @@ class _ReaderScreenState extends State<ReaderScreen>
           padding: const EdgeInsets.all(32),
           child: Text(
             _mediaPath == null
-                ? 'Choose an audio or video file to get started.'
+                ? 'Open My Library or choose an audio or video file to get started.'
                 : Platform.isMacOS
                     ? 'Choose an existing SRT transcript or generate one from this media.\n\nYour media stays hidden while the words follow along here.'
                     : 'Choose an SRT transcript for this media.\n\nYour media stays hidden while the words follow along here.',
@@ -2531,8 +2396,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final currentWordIndex = wordIndex++;
       final cue = _wordCuesByLine[line.index]?[currentWordIndex];
       final isFocusWord = cue != null && identical(cue, _focusWord);
-      final isSpoken = cue != null &&
-          cue.endMs < _position.inMilliseconds + _transcriptSyncOffsetMs;
+      final isSpoken = cue != null && cue.endMs < _displayTime(_position);
       final wordColor = _hideSpokenWords
           ? lineColor
           : isActiveWord || (isCurrent && isSpoken)
@@ -2644,7 +2508,15 @@ class _ReaderScreenState extends State<ReaderScreen>
       case 'define':
         await showDialog<void>(
           context: context,
-          builder: (_) => DefinitionDialog(word: dictionaryWord(word)),
+          builder: (dialog) => DefinitionDialog(
+              word: dictionaryWord(word),
+              onSave: dictionaryWord(word).isEmpty
+                  ? null
+                  : (entry) {
+                      Navigator.pop(dialog);
+                      unawaited(_addVocabulary(
+                          dictionaryWord(word), cue, line, entry));
+                    }),
         );
     }
   }
@@ -2687,6 +2559,8 @@ class _ReaderScreenState extends State<ReaderScreen>
         text: tokens.join(),
       );
     });
+    _indexSentences();
+    _syncToPosition(_position);
     await _saveWordData();
   }
 
@@ -2941,9 +2815,7 @@ class _ReaderScreenState extends State<ReaderScreen>
                     ),
                   ),
                   IconButton(
-                    tooltip: Platform.isMacOS
-                        ? 'Reading and transcription settings'
-                        : 'Reading colors',
+                    tooltip: 'Reading settings',
                     onPressed: _isTranscribing ? null : _openReaderSettings,
                     icon: const Icon(Icons.tune),
                   ),
@@ -2979,54 +2851,63 @@ class _ReaderScreenState extends State<ReaderScreen>
               ),
             ),
           const SizedBox(height: 10),
-          Row(
-            mainAxisAlignment: MainAxisAlignment.center,
-            children: [
-              IconButton(
-                tooltip: 'Back 10 seconds',
-                onPressed: _player == null ? null : () => _seekBy(-10),
-                icon: const Icon(Icons.replay_10, size: 34),
-              ),
-              const SizedBox(width: 30),
-              SizedBox(
-                width: 72,
-                height: 72,
-                child: FilledButton(
-                  onPressed: _togglePlayback,
-                  style: FilledButton.styleFrom(
-                    backgroundColor: Colors.white,
-                    foregroundColor: Colors.black,
-                    shape: const CircleBorder(),
-                    padding: EdgeInsets.zero,
+          FittedBox(
+              fit: BoxFit.scaleDown,
+              child: Row(
+                mainAxisSize: MainAxisSize.min,
+                children: [
+                  _repeatButton(),
+                  IconButton(
+                    tooltip: 'Back 10 seconds',
+                    onPressed: _player == null ? null : () => _seekBy(-10),
+                    icon: const Icon(Icons.replay_10, size: 34),
                   ),
-                  child: _isLoading
-                      ? const SizedBox(
-                          width: 22,
-                          height: 22,
-                          child: CircularProgressIndicator(strokeWidth: 2),
-                        )
-                      : SizedBox(
-                          width: 42,
-                          height: 42,
-                          child: Center(
-                            child: playing
-                                ? const Icon(Icons.pause, size: 42)
-                                : const CustomPaint(
-                                    size: Size(42, 42),
-                                    painter: _CenteredPlayTrianglePainter(),
-                                  ),
-                          ),
-                        ),
-                ),
-              ),
-              const SizedBox(width: 30),
-              IconButton(
-                tooltip: 'Forward 10 seconds',
-                onPressed: _player == null ? null : () => _seekBy(10),
-                icon: const Icon(Icons.forward_10, size: 34),
-              ),
-            ],
-          ),
+                  const SizedBox(width: 12),
+                  SizedBox(
+                    width: 72,
+                    height: 72,
+                    child: FilledButton(
+                      onPressed: _togglePlayback,
+                      style: FilledButton.styleFrom(
+                        backgroundColor: Colors.white,
+                        foregroundColor: Colors.black,
+                        shape: const CircleBorder(),
+                        padding: EdgeInsets.zero,
+                      ),
+                      child: _isLoading
+                          ? const SizedBox(
+                              width: 22,
+                              height: 22,
+                              child: CircularProgressIndicator(strokeWidth: 2),
+                            )
+                          : SizedBox(
+                              width: 42,
+                              height: 42,
+                              child: Center(
+                                child: playing
+                                    ? const Icon(Icons.pause, size: 42)
+                                    : const CustomPaint(
+                                        size: Size(42, 42),
+                                        painter: _CenteredPlayTrianglePainter(),
+                                      ),
+                              ),
+                            ),
+                    ),
+                  ),
+                  const SizedBox(width: 12),
+                  IconButton(
+                    tooltip: 'Forward 10 seconds',
+                    onPressed: _player == null ? null : () => _seekBy(10),
+                    icon: const Icon(Icons.forward_10, size: 34),
+                  ),
+                  IconButton(
+                      tooltip: 'Sleep timer',
+                      onPressed: _chooseTimer,
+                      icon: Icon(_sleepDeadline == null
+                          ? Icons.bedtime_outlined
+                          : Icons.bedtime)),
+                ],
+              )),
         ],
       ),
     );
@@ -3081,105 +2962,139 @@ Future<void> showColorPalette(
   ValueChanged<String> onSelected,
 ) async {
   var copied = false;
+  var draft = selected;
+  final field = GlobalKey<FormFieldState<String>>();
   const createOwnColor = '__create_own_color__';
   final color = await showDialog<String>(
     context: context,
-    builder: (context) => AlertDialog(
-      title: const Text('Choose a color'),
-      scrollable: true,
-      actions: [
-        TextButton(
-            onPressed: () => Navigator.pop(context),
-            child: const Text('Cancel')),
-      ],
-      content: Column(
-        mainAxisSize: MainAxisSize.min,
-        crossAxisAlignment: CrossAxisAlignment.stretch,
-        children: [
-          Row(children: [
-            CircleAvatar(backgroundColor: _colorFromHex(selected), radius: 16),
-            const SizedBox(width: 12),
-            Expanded(
-                child: Column(
-                    crossAxisAlignment: CrossAxisAlignment.start,
-                    children: [
-                  const Text('Current color'),
-                  Text(selected,
-                      style: Theme.of(context).textTheme.titleMedium),
-                ])),
-            StatefulBuilder(
-                builder: (context, update) => IconButton(
-                    tooltip: copied ? 'Color code copied' : 'Copy color code',
-                    icon: Icon(copied ? Icons.check : Icons.copy),
-                    onPressed: () async {
-                      try {
-                        await Clipboard.setData(ClipboardData(text: selected));
-                        if (context.mounted) update(() => copied = true);
-                      } on PlatformException {
-                        if (context.mounted) {
-                          update(() => copied = false);
-                          ScaffoldMessenger.of(context).showSnackBar(
-                              const SnackBar(
-                                  content:
-                                      Text('Could not copy the color code.')));
-                        }
-                      }
-                    })),
-          ]),
-          const Divider(height: 24),
-          Wrap(
-            spacing: 10,
-            runSpacing: 10,
-            children: _readingPalette.map((hex) {
-              final isSelected = hex == selected;
-              return Tooltip(
-                message: hex,
-                child: InkWell(
-                  onTap: () => Navigator.pop(context, hex),
-                  customBorder: const CircleBorder(),
-                  child: Container(
-                    width: 42,
-                    height: 42,
-                    decoration: BoxDecoration(
-                      color: _colorFromHex(hex),
-                      shape: BoxShape.circle,
-                      border: Border.all(
-                        color: isSelected
-                            ? Colors.lightBlueAccent
-                            : Colors.white54,
-                        width: isSelected ? 4 : 1,
+    builder: (context) => StatefulBuilder(builder: (context, update) {
+      final valid = _validateColorHex(draft) == null;
+      void apply() {
+        if (field.currentState!.validate()) Navigator.pop(context, draft);
+      }
+
+      return AlertDialog(
+        title: const Text('Choose a color'),
+        scrollable: true,
+        actions: [
+          TextButton(
+              onPressed: () => Navigator.pop(context),
+              child: const Text('Cancel')),
+          FilledButton(onPressed: apply, child: const Text('Use this color')),
+        ],
+        content: SizedBox(
+            width: 320,
+            child: Column(
+              mainAxisSize: MainAxisSize.min,
+              crossAxisAlignment: CrossAxisAlignment.stretch,
+              children: [
+                Row(children: [
+                  CircleAvatar(
+                      backgroundColor: _colorFromHex(valid ? draft : selected),
+                      radius: 16),
+                  const SizedBox(width: 12),
+                  Expanded(
+                      child: TextFormField(
+                    key: field,
+                    initialValue: selected,
+                    selectAllOnFocus: true,
+                    autovalidateMode: AutovalidateMode.onUserInteraction,
+                    autocorrect: false,
+                    enableSuggestions: false,
+                    decoration: const InputDecoration(
+                        labelText: 'Current color',
+                        hintText: '#RRGGBB',
+                        errorMaxLines: 3),
+                    validator: (value) => _validateColorHex(value),
+                    onChanged: (value) => update(() {
+                      draft = value.trim().toUpperCase();
+                      copied = false;
+                    }),
+                    onFieldSubmitted: (_) => apply(),
+                  )),
+                  IconButton(
+                      tooltip: copied ? 'Color code copied' : 'Copy color code',
+                      icon: Icon(copied ? Icons.check : Icons.copy),
+                      onPressed: !valid
+                          ? null
+                          : () async {
+                              final code = draft;
+                              try {
+                                await Clipboard.setData(
+                                    ClipboardData(text: code));
+                                if (context.mounted && draft == code) {
+                                  update(() => copied = true);
+                                }
+                              } on PlatformException {
+                                if (context.mounted) {
+                                  update(() => copied = false);
+                                  ScaffoldMessenger.of(context).showSnackBar(
+                                      const SnackBar(
+                                          content: Text(
+                                              'Could not copy the color code.')));
+                                }
+                              }
+                            }),
+                ]),
+                const Divider(height: 24),
+                Wrap(
+                  spacing: 10,
+                  runSpacing: 10,
+                  children: _readingPalette.map((hex) {
+                    final isSelected = hex == draft;
+                    return Tooltip(
+                      message: hex,
+                      child: InkWell(
+                        onTap: () => Navigator.pop(context, hex),
+                        customBorder: const CircleBorder(),
+                        child: Container(
+                          width: 42,
+                          height: 42,
+                          decoration: BoxDecoration(
+                            color: _colorFromHex(hex),
+                            shape: BoxShape.circle,
+                            border: Border.all(
+                              color: isSelected
+                                  ? Colors.lightBlueAccent
+                                  : Colors.white54,
+                              width: isSelected ? 4 : 1,
+                            ),
+                          ),
+                          child: isSelected
+                              ? Icon(Icons.check,
+                                  color: ThemeData.estimateBrightnessForColor(
+                                              _colorFromHex(hex)) ==
+                                          Brightness.dark
+                                      ? Colors.white
+                                      : Colors.black)
+                              : null,
+                        ),
                       ),
-                    ),
-                    child: isSelected
-                        ? Icon(Icons.check,
-                            color: ThemeData.estimateBrightnessForColor(
-                                        _colorFromHex(hex)) ==
-                                    Brightness.dark
-                                ? Colors.white
-                                : Colors.black)
-                        : null,
+                    );
+                  }).toList(),
+                ),
+                const SizedBox(height: 12),
+                Align(
+                  alignment: Alignment.centerRight,
+                  child: TextButton.icon(
+                    icon: const Icon(Icons.colorize),
+                    label: const Text('Edit custom color'),
+                    onPressed: () {
+                      if (field.currentState!.validate()) {
+                        Navigator.pop(context, createOwnColor);
+                      }
+                    },
                   ),
                 ),
-              );
-            }).toList(),
-          ),
-          const SizedBox(height: 12),
-          Align(
-            alignment: Alignment.centerRight,
-            child: TextButton.icon(
-              icon: const Icon(Icons.colorize),
-              label: const Text('Edit custom color'),
-              onPressed: () => Navigator.pop(context, createOwnColor),
-            ),
-          ),
-        ],
-      ),
-    ),
+              ],
+            )),
+      );
+    }),
   );
   if (color == createOwnColor) {
     if (!context.mounted) return;
     final custom = await showDialog<String>(
-        context: context, builder: (_) => _CustomColorDialog(selected));
+        context: context, builder: (_) => _CustomColorDialog(draft));
     if (context.mounted && custom != null) onSelected(custom);
   } else if (color != null && context.mounted) {
     onSelected(color);
@@ -3329,42 +3244,6 @@ String? _validateColorHex(String? value) {
 Color _colorFromHex(String value) => Color(
       int.parse(value.trim().substring(1), radix: 16) | 0xFF000000,
     );
-
-class _ReaderSettings {
-  const _ReaderSettings({
-    required this.model,
-    required this.language,
-    required this.highlightColor,
-    required this.maxWordsPerLine,
-    required this.backgroundColor,
-    required this.previousLineColor,
-    required this.currentLineColor,
-    required this.futureLineColor,
-    required this.transcriptSyncOffsetMs,
-    required this.keepReadLinesHighlighted,
-    required this.currentLineFontSize,
-    required this.matchTranscriptLineSizes,
-    required this.justifyText,
-    required this.hideSpokenWords,
-    required this.keepAudioPlayingInBackground,
-  });
-
-  final String model;
-  final String language;
-  final String highlightColor;
-  final int maxWordsPerLine;
-  final String backgroundColor;
-  final String previousLineColor;
-  final String currentLineColor;
-  final String futureLineColor;
-  final int transcriptSyncOffsetMs;
-  final bool keepReadLinesHighlighted;
-  final double currentLineFontSize;
-  final bool matchTranscriptLineSizes;
-  final bool justifyText;
-  final bool hideSpokenWords;
-  final bool keepAudioPlayingInBackground;
-}
 
 String _formatSyncOffset(int milliseconds) {
   if (milliseconds > 0) return '+$milliseconds ms';
@@ -3812,7 +3691,11 @@ Future<bool> revealTranscriptWord(
 
 class CompactTimingControl extends StatelessWidget {
   const CompactTimingControl(
-      {super.key, required this.offsetMs, required this.onChanged});
+      {super.key,
+      required this.offsetMs,
+      required this.onChanged,
+      this.stepMs = 30});
+  final int stepMs;
 
   final int offsetMs;
   final ValueChanged<int> onChanged;
@@ -3821,10 +3704,10 @@ class CompactTimingControl extends StatelessWidget {
   Widget build(BuildContext context) => Row(
         children: [
           IconButton(
-            tooltip: 'Delay highlight by 30 ms',
+            tooltip: 'Delay highlight by $stepMs ms',
             onPressed: offsetMs <= -10000
                 ? null
-                : () => onChanged((offsetMs - 30).clamp(-10000, 10000)),
+                : () => onChanged((offsetMs - stepMs).clamp(-10000, 10000)),
             icon: const Icon(Icons.remove),
           ),
           Expanded(
@@ -3837,10 +3720,10 @@ class CompactTimingControl extends StatelessWidget {
             onChanged: (value) => onChanged(value.round()),
           )),
           IconButton(
-            tooltip: 'Advance highlight by 30 ms',
+            tooltip: 'Advance highlight by $stepMs ms',
             onPressed: offsetMs >= 10000
                 ? null
-                : () => onChanged((offsetMs + 30).clamp(-10000, 10000)),
+                : () => onChanged((offsetMs + stepMs).clamp(-10000, 10000)),
             icon: const Icon(Icons.add),
           ),
         ],
@@ -3865,4 +3748,15 @@ class PlaybackPositionReads {
       if (identical(_pending, request)) _pending = null;
     }
   }
+}
+
+String _formatTime(Duration duration) {
+  final seconds = duration.inSeconds;
+  final hours = seconds ~/ 3600;
+  final minutes = (seconds % 3600) ~/ 60;
+  final remaining = seconds % 60;
+  if (hours > 0) {
+    return '$hours:${minutes.toString().padLeft(2, '0')}:${remaining.toString().padLeft(2, '0')}';
+  }
+  return '$minutes:${remaining.toString().padLeft(2, '0')}';
 }

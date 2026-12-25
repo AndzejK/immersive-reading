@@ -2,6 +2,8 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 import 'package:flutter_test/flutter_test.dart';
 import 'package:immersive_reading/main.dart';
+import 'package:immersive_reading/audiobook_library.dart';
+import 'package:immersive_reading/book_library.dart';
 
 void main() {
   Future<void> open(
@@ -319,5 +321,150 @@ void main() {
     expect(offset, 9940);
     await tap('Advance highlight by 30 ms');
     expect(offset, 9970);
+  });
+
+  group('Reading settings', () {
+    ReadingSettings? result;
+    int? preview;
+
+    Future<void> launch(WidgetTester tester, {bool mac = false}) async {
+      result = null;
+      preview = null;
+      await open(tester, (context) async {
+        result = await showDialog<ReadingSettings>(
+          context: context,
+          builder: (_) => ReadingSettingsDialog(
+            initial: const ReadingSettings(offset: 100),
+            transcription: mac,
+            onTimingChanged: (value) => preview = value,
+            previewLabel: (value) => 'Preview $value',
+          ),
+        );
+      });
+    }
+
+    Future<void> choose(WidgetTester tester, String label) async {
+      final target = find.text(label);
+      await Scrollable.ensureVisible(tester.element(target), alignment: 0.5);
+      await tester.pumpAndSettle();
+      expect(target.hitTestable(), findsOneWidget);
+      await tester.tap(target);
+      await tester.pumpAndSettle();
+    }
+
+    testWidgets('draft survives tab changes and compact timing',
+        (tester) async {
+      await launch(tester);
+      expect(find.text('Transcription'), findsNothing);
+      await choose(tester, 'All equal');
+      await choose(tester, 'Justified');
+      await choose(tester, 'Highlighting');
+      await choose(tester, 'One color');
+      await choose(tester, 'Customize colors');
+      expect(find.byKey(const ValueKey('word-highlight-color')), findsNothing);
+      await choose(tester, 'Highlight color');
+      expect(find.byKey(const ValueKey('previous-line-color')), findsNothing);
+      expect(
+          find.byKey(const ValueKey('word-highlight-color')), findsOneWidget);
+      for (final tooltip in [
+        'Minimize settings to preview transcript',
+        'Advance highlight by 30 ms',
+        'Restore reading settings'
+      ]) {
+        await tester.tap(find.byTooltip(tooltip));
+        await tester.pumpAndSettle();
+      }
+      expect(preview, 130);
+      expect(find.text('Preview 130'), findsOneWidget);
+      await choose(tester, 'Playback');
+      await choose(tester, 'Play in background');
+      await choose(tester, 'Save settings');
+      expect(result!.offset, 130);
+      expect(result!.backgroundPlayback, isTrue);
+      expect(result!.appearance.matchSizes, isTrue);
+      expect(result!.appearance.justify, isTrue);
+      expect(result!.appearance.hideSpoken, isTrue);
+      expect(result!.appearance.keepRead, isTrue);
+    });
+
+    testWidgets('reset only affects the selected section', (tester) async {
+      await launch(tester, mac: true);
+      await choose(tester, 'Transcription');
+      await tester.enterText(find.byType(TextFormField), 'auto');
+      await choose(tester, 'Text');
+      await choose(tester, 'Justified');
+      await choose(tester, 'Highlighting');
+      await choose(tester, 'One color');
+      await choose(tester, 'Reset highlighting defaults');
+      expect(preview, 0);
+      await choose(tester, 'Save settings');
+      expect(result!.appearance.hideSpoken, isFalse);
+      expect(result!.appearance.justify, isTrue);
+      expect(result!.language, 'auto');
+    });
+
+    testWidgets('narrow screen with large text can edit and cancel',
+        (tester) async {
+      await tester.binding.setSurfaceSize(const Size(320, 640));
+      addTearDown(() => tester.binding.setSurfaceSize(null));
+      tester.platformDispatcher.textScaleFactorTestValue = 1.5;
+      addTearDown(tester.platformDispatcher.clearTextScaleFactorTestValue);
+      await launch(tester);
+      await choose(tester, 'All equal');
+      await choose(tester, 'Highlighting');
+      await choose(tester, 'One color');
+      expect(find.text('The current line still follows the audio.'),
+          findsOneWidget);
+      await choose(tester, 'Cancel');
+      expect(result, isNull);
+      expect(find.byType(ReadingSettingsDialog), findsNothing);
+    });
+  });
+
+  testWidgets(
+      'My Library resumes, expands completed books and offers recovery on a phone',
+      (tester) async {
+    await tester.binding.setSurfaceSize(const Size(320, 640));
+    addTearDown(() => tester.binding.setSurfaceSize(null));
+    SavedBook book(String title) => SavedBook(
+        folder: Uri.directory('/$title'),
+        title: title,
+        chapters: [
+          BookChapter(
+              title: 'Intro',
+              mediaName: 'intro.mp3',
+              mediaUri: Uri.file('/intro.mp3'))
+        ],
+        positionMs: 90000,
+        durationMs: 180000);
+    final reading = book('Reading');
+    final done = book('Finished')..completed = true;
+    LibraryChoice? result;
+    Future<void> launch() => open(tester, (context) async {
+          result = await showDialog<LibraryChoice>(
+              context: context,
+              builder: (_) => LibraryDialog(
+                  books: [reading, done], unavailable: {done.folder}));
+        });
+    await launch();
+    expect(find.text('Chapter 1 of 1 · 1:30'), findsOneWidget);
+    expect(find.text('Finished'), findsNothing);
+    await tester.tap(find.text('Reading'));
+    await tester.pumpAndSettle();
+    expect(result, (action: LibraryAction.resume, book: reading));
+    await launch();
+    await tester.tap(find.text('Completed (1)'));
+    await tester.pumpAndSettle();
+    expect(find.textContaining('Folder unavailable'), findsOneWidget);
+    await tester.ensureVisible(find.byTooltip('Options for Finished'));
+    await tester.tap(find.byTooltip('Options for Finished'));
+    await tester.pumpAndSettle();
+    await tester.tap(find.text('Locate folder'));
+    await tester.pumpAndSettle();
+    expect(result, (action: LibraryAction.locate, book: done));
+    await launch();
+    await tester.tap(find.text('Add audiobook'));
+    await tester.pumpAndSettle();
+    expect(result!.action, LibraryAction.add);
   });
 }

@@ -63,9 +63,13 @@ Future<Definition?> lookupDefinition(String word) async {
 
 class DefinitionDialog extends StatefulWidget {
   const DefinitionDialog(
-      {super.key, required this.word, this.lookup = lookupDefinition});
+      {super.key,
+      required this.word,
+      this.onSave,
+      this.lookup = lookupDefinition});
 
   final String word;
+  final ValueChanged<Definition?>? onSave;
   final Future<Definition?> Function(String) lookup;
 
   @override
@@ -113,6 +117,12 @@ class _DefinitionDialogState extends State<DefinitionDialog> {
               ],
             ),
             actions: [
+              if (!loading && widget.onSave != null)
+                FilledButton(
+                    onPressed: () => widget.onSave!(entry),
+                    child: Text(entry == null
+                        ? 'Save word without definition'
+                        : 'Save to notebook')),
               if (!loading && snapshot.hasError)
                 TextButton(
                   onPressed: () {
