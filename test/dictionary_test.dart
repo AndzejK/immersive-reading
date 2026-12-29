@@ -25,8 +25,27 @@ void main() {
       {'text': '/həˈləʊ/'}
     ];
     expect(parseDefinition([entry]),
-        (meaning: 'A greeting.', part: 'noun', ipa: '/həˈləʊ/'));
+        (meaning: 'A greeting.', example: null, part: 'noun', ipa: '/həˈləʊ/'));
     expect(() => parseDefinition([]), throwsFormatException);
+  });
+
+  test('keeps only an example from the selected meaning', () {
+    final result = parseDefinition([
+      {
+        'meanings': [
+          {
+            'definitions': [
+              {
+                'definition': 'To grant.',
+                'example': 'The award confers a privilege.'
+              },
+              {'definition': 'To discuss.', 'example': 'They confer daily.'}
+            ]
+          }
+        ]
+      }
+    ]);
+    expect(result.example, 'The award confers a privilege.');
   });
 
   testWidgets('failed request can be retried and closed', (tester) async {
@@ -45,6 +64,7 @@ void main() {
                                 }
                                 return (
                                   meaning: 'A greeting.',
+                                  example: null,
                                   ipa: '/həˈləʊ/',
                                   part: 'noun'
                                 );

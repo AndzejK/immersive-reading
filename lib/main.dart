@@ -9,9 +9,12 @@ import 'package:flutter/rendering.dart';
 import 'package:flutter/services.dart';
 import 'package:path_provider/path_provider.dart';
 import 'package:video_player/video_player.dart';
+import 'android_playback.dart';
 import 'book_library.dart';
 import 'audiobook_library.dart';
 import 'reading_tools.dart';
+import 'reading_note.dart';
+import 'note_export.dart';
 import 'reading_dialogs.dart';
 import 'dictionary.dart';
 import 'transcription_service.dart';
@@ -19,6 +22,7 @@ import 'transcript_search.dart';
 
 part 'reading_settings.dart';
 part 'library_dialog.dart';
+part 'note_dialogs.dart';
 
 void main() {
   runApp(const ImmersiveReadingApp());
@@ -35,10 +39,15 @@ class ImmersiveReadingApp extends StatelessWidget {
       theme: ThemeData(
         brightness: Brightness.dark,
         colorScheme: ColorScheme.fromSeed(
-          seedColor: const Color(0xFFD66A00),
+          seedColor: _colorFromHex(ReadingTheme.indigo),
+          primary: _colorFromHex(ReadingTheme.lavender),
+          onPrimary: _colorFromHex(ReadingTheme.darkViolet),
+          primaryContainer: _colorFromHex(ReadingTheme.indigo),
+          onPrimaryContainer: _colorFromHex(ReadingTheme.paleViolet),
+          surface: _colorFromHex(ReadingTheme.darkViolet),
           brightness: Brightness.dark,
         ),
-        scaffoldBackgroundColor: const Color(0xFFB94F00),
+        scaffoldBackgroundColor: _colorFromHex(ReadingTheme.darkViolet),
         useMaterial3: true,
       ),
       home: const ReaderScreen(),
@@ -47,7 +56,9 @@ class ImmersiveReadingApp extends StatelessWidget {
 }
 
 class ReaderScreen extends StatefulWidget {
-  const ReaderScreen({super.key});
+  const ReaderScreen({super.key, this.journal});
+
+  final ReadingJournal? journal;
 
   @override
   State<ReaderScreen> createState() => _ReaderScreenState();
@@ -70,6 +81,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   TranscriptCue? _focusWord;
   bool _seekingPassage = false;
   VideoPlayerController? _player;
+  AndroidPlayback? _androidPlayback;
   File? _temporaryMediaFile;
   File? _temporaryTranscriptFile;
   final WhisperTranscriptionService _transcriber =
@@ -89,26 +101,31 @@ class _ReaderScreenState extends State<ReaderScreen>
   String? _error;
   String _model = 'small';
   String _language = 'en';
-  String _highlightColor = '#00FF00';
-  String _backgroundColor = '#B94F00';
-  String _previousLineColor = '#B0B0B0';
-  String _currentLineColor = '#FFFFFF';
-  String _futureLineColor = '#000000';
+  String _highlightColor = ReadingTheme.standard.highlight;
+  String _backgroundColor = ReadingTheme.standard.background;
+  String _previousLineColor = ReadingTheme.standard.previous;
+  String _currentLineColor = ReadingTheme.standard.current;
+  String _futureLineColor = ReadingTheme.standard.future;
   bool _keepReadLinesHighlighted = false;
   bool _matchTranscriptLineSizes = false;
   bool _justifyText = false;
   final _themes = <String, ReadingTheme>{};
-  final _journal = ReadingJournal();
+  late final _journal = widget.journal ?? ReadingJournal();
   late final Future<bool> _journalReady;
   Timer? _journalTimer;
   Timer? _sleepTimer;
   DateTime? _sleepDeadline;
   bool _sleepExpired = false;
   bool _focusMode = false;
+  bool _takingNote = false;
+  bool _showPause = false;
   bool _sentencePause = false;
   ReadingSentence? _pausedSentence;
+  TranscriptCue? _jumpCue;
   List<ReadingSentence> _sentences = [];
   bool _hideSpokenWords = false;
+  bool _playAfterJump = false;
+  bool _pageByPage = false;
   bool _keepAudioPlayingInBackground = false;
   bool _wasPlayingBeforeBackground = false;
   bool _backgroundTransitionHandled = false;
@@ -139,6 +156,12 @@ class _ReaderScreenState extends State<ReaderScreen>
   void initState() {
     super.initState();
     WidgetsBinding.instance.addObserver(this);
+    if (Platform.isAndroid) {
+      _androidPlayback = AndroidPlayback(
+          onCommand: _handlePlaybackCommand,
+          onError: (error) =>
+              _showError('Android playback controls unavailable. $error'));
+    }
     _journalReady = _loadJournal();
     _wordDataReady = _restoreWordData();
     unawaited(_setScreenAwake(true));
@@ -159,10 +182,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         !_backgroundTransitionHandled) {
       _backgroundTransitionHandled = true;
       _positionReads.invalidate();
-      final player = _player;
-      _wasPlayingBeforeBackground = player?.value.isPlaying ?? false;
+      _wasPlayingBeforeBackground = _showPause;
       if (!_keepAudioPlayingInBackground && _wasPlayingBeforeBackground) {
-        unawaited(player!.pause());
+        unawaited(_setPlayback(false));
       }
     } else if (state == AppLifecycleState.resumed) {
       if (_sleepDeadline?.isAfter(DateTime.now()) == false) {
@@ -172,7 +194,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _wasPlayingBeforeBackground = false;
       _backgroundTransitionHandled = false;
       if (!_keepAudioPlayingInBackground && shouldResume) {
-        unawaited(_player?.play());
+        unawaited(_setPlayback(true, resumingApp: true));
       }
       if (_keepAudioPlayingInBackground && shouldResume) {
         final value = _player?.value;
@@ -200,6 +222,9 @@ class _ReaderScreenState extends State<ReaderScreen>
   // A native pause can land just inside the next cue. Keep the completed
   // sentence visible without changing the player's actual resume position.
   int _displayTime(Duration position) {
+    // A verified seek may stop just before the cue. Pin its visual marker
+    // until Play so the preceding word never appears selected.
+    if (_jumpCue != null) return _jumpCue!.startMs;
     final paused = _pausedSentence;
     return paused == null
         ? position.inMilliseconds + _transcriptSyncOffsetMs
@@ -362,7 +387,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       return;
     }
     try {
-      await _player?.pause();
+      await _pausePlayer(_player);
       await _saveBookProgress();
     } catch (error) {
       _showError('Could not pause playback. $error');
@@ -447,7 +472,10 @@ class _ReaderScreenState extends State<ReaderScreen>
           'activateBookFolderBookmark', {'bookmark': bookmark});
 
   Future<void> _openLibraryBook(
-      {SavedBook? previous, bool pick = false, bool restart = false}) async {
+      {SavedBook? previous,
+      bool pick = false,
+      bool restart = false,
+      ReadingNote? note}) async {
     setState(() => _isLoading = true);
     final oldBookmark = _book?.bookmark;
     try {
@@ -481,7 +509,15 @@ class _ReaderScreenState extends State<ReaderScreen>
       _unavailable.remove(previous?.folder);
       _unavailable.remove(candidate.folder);
 
-      await _openBookChapter(candidate.chapterIndex,
+      final index = note == null
+          ? candidate.chapterIndex
+          : candidate.chapters
+              .indexWhere((chapter) => chapter.mediaName == note.media);
+      if (index < 0) {
+        throw const FormatException('The chapter for this note is missing.');
+      }
+      await _openBookChapter(index,
+          note: note,
           resumePositionMs: candidate.positionMs,
           opening: candidate,
           saveCurrent: false);
@@ -547,6 +583,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _openBookChapter(
     int index, {
     SavedBook? opening,
+    ReadingNote? note,
     int resumePositionMs = 0,
     bool autoplay = false,
     bool saveCurrent = true,
@@ -598,12 +635,25 @@ class _ReaderScreenState extends State<ReaderScreen>
       await controller.initialize();
       await controller.setLooping(false);
       await controller.setPlaybackSpeed(_playbackSpeed);
+      if (note != null &&
+          note.durationMs != controller.value.duration.inMilliseconds) {
+        throw const FormatException(
+            'The chapter duration has changed since this note was saved.');
+      }
       final target = Duration(
-        milliseconds: resumePositionMs
+        milliseconds: (note?.positionMs ?? resumePositionMs)
             .clamp(0, controller.value.duration.inMilliseconds)
             .toInt(),
       );
-      if (target > Duration.zero) await controller.seekTo(target);
+      if (note != null) {
+        final landed = await _seekAndConfirmPosition(controller, target,
+            toleranceMs: 80, verifyStable: true);
+        if ((landed - target).inMilliseconds.abs() > 80) {
+          throw StateError('Could not reach the saved passage.');
+        }
+      } else if (target > Duration.zero) {
+        await controller.seekTo(target);
+      }
       if (!mounted) {
         await controller.dispose();
         return;
@@ -1169,8 +1219,11 @@ class _ReaderScreenState extends State<ReaderScreen>
           _matchTranscriptLineSizes = matchTranscriptLineSizes;
         }
         if (hideSpokenWords is bool) _hideSpokenWords = hideSpokenWords;
+        _playAfterJump = preferences['playAfterJump'] == true;
+        _pageByPage = preferences['pageByPage'] == true;
         if (keepAudioPlayingInBackground is bool) {
           _keepAudioPlayingInBackground = keepAudioPlayingInBackground;
+          _syncPlaybackControls();
         }
       });
     } catch (_) {
@@ -1195,6 +1248,8 @@ class _ReaderScreenState extends State<ReaderScreen>
           'justifyText': _justifyText,
           'themes': _themes,
           'hideSpokenWords': _hideSpokenWords,
+          'playAfterJump': _playAfterJump,
+          'pageByPage': _pageByPage,
           'keepAudioPlayingInBackground': _keepAudioPlayingInBackground,
         }),
         flush: true,
@@ -1225,6 +1280,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                 keepRead: _keepReadLinesHighlighted),
             themes: _themes,
             offset: originalSyncOffsetMs,
+            playAfterJump: _playAfterJump,
+            pageByPage: _pageByPage,
             backgroundPlayback: _keepAudioPlayingInBackground,
             model: _model,
             language: _language,
@@ -1263,7 +1320,10 @@ class _ReaderScreenState extends State<ReaderScreen>
       _matchTranscriptLineSizes = appearance.matchSizes;
       _justifyText = appearance.justify;
       _hideSpokenWords = appearance.hideSpoken;
+      _playAfterJump = settings.playAfterJump;
+      _pageByPage = settings.pageByPage;
       _keepAudioPlayingInBackground = settings.backgroundPlayback;
+      _syncPlaybackControls();
       _syncToPosition(_position);
     });
     _scrollToActiveLine();
@@ -1273,6 +1333,10 @@ class _ReaderScreenState extends State<ReaderScreen>
   void _previewTranscriptSyncOffset(int offsetMs) {
     if (!mounted) return;
     setState(() {
+      if (offsetMs != _transcriptSyncOffsetMs && _jumpCue != null) {
+        _jumpCue = null;
+        _focusWord = null;
+      }
       _transcriptSyncOffsetMs = offsetMs.clamp(-10000, 10000);
       _syncToPosition(_position);
     });
@@ -1294,6 +1358,7 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   void _indexSentences() {
     _pausedSentence = null;
+    _jumpCue = null;
     final words = _lines.map((l) => l.text.split(RegExp(r'\s+'))).toList();
     _sentences = groupSentences(_cues.map((cue) {
       final index = cue.wordIndex;
@@ -1312,22 +1377,24 @@ class _ReaderScreenState extends State<ReaderScreen>
     }).toList());
   }
 
-  Future<void> _repeatSentence() async {
+  Future<void> _rewindSentence() async {
     final player = _player;
     if (player == null || _sentences.isEmpty) return;
     if (player.value.isPlaying) await _refreshPosition(force: true);
     if (!mounted || player != _player) return;
-    final sentence = _pausedSentence ??
-        sentenceAt(
-            _sentences, _position.inMilliseconds + _transcriptSyncOffsetMs);
-    if (sentence != null) {
-      await _seekToCue(_cues[sentence.first], autoplay: true);
-    }
+    final sentence = rewindTarget(_sentences, _displayTime(_position),
+        pausedAfter: _pausedSentence);
+    if (sentence != null) await _jumpTo(_cues[sentence.first]);
   }
+
+  Future<void> _jumpTo(TranscriptCue cue) => _seekToCue(cue,
+      focusWord: cue.wordIndex == null ? null : cue,
+      autoplay: _playAfterJump,
+      navigation: true);
 
   Future<void> _pauseForSentence(VideoPlayerController player) async {
     try {
-      await player.pause();
+      await _pausePlayer(player);
       if (!mounted || player != _player) return;
       await _refreshPosition(force: true);
       if (!mounted || player != _player) return;
@@ -1367,7 +1434,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     _sleepExpired = true;
     setState(() => _sleepDeadline = null);
     try {
-      await _player?.pause();
+      await _pausePlayer(_player);
       await _refreshPosition(force: true);
       await _saveBookProgress();
       _notify('Sleep timer ended');
@@ -1387,13 +1454,16 @@ class _ReaderScreenState extends State<ReaderScreen>
           margin: EdgeInsets.fromLTRB(12, 0, 12, _focusMode ? 56 : 108)));
   }
 
+  final _noteExport = NoteExport();
+
   Future<bool> _loadJournal() async {
     try {
       await _journal.load();
+      unawaited(_noteExport.update(_journal.notes));
       return true;
     } catch (_) {
       _showError(
-          'Could not load the vocabulary notebook and reading statistics. Existing data was left intact.');
+          'Could not load notes, vocabulary or reading statistics. Existing data was left intact.');
       return false;
     }
   }
@@ -1418,8 +1488,76 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
+  // ExoPlayer can report isPlaying=false while it buffers a requested
+  // play. Leave Pause available so the user can cancel that pending play.
+  void _onPlaybackChanged() {
+    final value = _player?.value;
+    if (value == null || !mounted) return;
+    final playing = !value.hasError &&
+        (value.isPlaying ||
+            (_showPause && value.isBuffering && !value.isCompleted));
+    if (playing != _showPause) setState(() => _showPause = playing);
+    _syncPlaybackControls();
+  }
+
+  Future<void> _pausePlayer(VideoPlayerController? player) async {
+    if (player == null) return;
+    if (_showPause && mounted && player == _player) {
+      setState(() => _showPause = false);
+    }
+    await player.pause();
+  }
+
+  void _syncPlaybackControls() {
+    final player = _player;
+    final controls = _androidPlayback;
+    if (controls == null) return;
+    if (!_keepAudioPlayingInBackground || player == null) {
+      controls.clear();
+      return;
+    }
+    final value = player.value;
+    controls.update(
+        _showPause == value.isPlaying
+            ? value
+            : value.copyWith(isPlaying: _showPause),
+        title: _mediaName ?? 'Immersive Reading',
+        book: _bookTitle);
+  }
+
+  Future<void> _handlePlaybackCommand(MethodCall call) async {
+    final player = _player;
+    if (player == null ||
+        !_keepAudioPlayingInBackground ||
+        _takingNote ||
+        _isLoading ||
+        _seekingPassage ||
+        _isScrubbingTimeline) {
+      return;
+    }
+    switch (call.method) {
+      case 'play':
+      case 'pause':
+        final play = call.method == 'play';
+        // A deliberate lock-screen pause isn't a background interruption.
+        _wasPlayingBeforeBackground = false;
+        await _setPlayback(play);
+      case 'back':
+        await _seekBy(-10);
+      case 'forward':
+        await _seekBy(10);
+      case 'seek':
+        final ms = call.arguments;
+        if (ms is int) {
+          await _seekFromControls(absolute: Duration(milliseconds: ms));
+        }
+    }
+  }
+
   void _watchPlayer(VideoPlayerController player) {
     player.addListener(_trackListening);
+    player.addListener(_onPlaybackChanged);
+    _onPlaybackChanged();
     _journalTimer?.cancel();
     _journalTimer = Timer.periodic(const Duration(seconds: 30), (_) {
       if (_journal.running) unawaited(_saveJournal());
@@ -1448,19 +1586,26 @@ class _ReaderScreenState extends State<ReaderScreen>
   Future<void> _addVocabulary(String word, TranscriptCue cue,
       TranscriptLine line, Definition? entry) async {
     if (!await _canOpenJournal()) return;
-    final sentence = sentenceAt(_sentences, cue.startMs)?.text ?? line.text;
+    final sentence = notebookSentence(
+        _lines.map((l) => l.text).toList(), line.index, cue.wordIndex!);
     final source = _mediaName ?? 'Transcript';
     final words = _journal.words;
     final index = words.indexWhere(
-        (e) => e.word == word && e.sentence == sentence && e.source == source);
-    if (index >= 0 && (entry == null || words[index].meaning != null)) {
+        (e) => e.word == word && e.excerpt == sentence && e.source == source);
+    final existing = index < 0 ? null : words[index];
+    if (existing != null &&
+        (entry == null ||
+            (existing.meaning != null &&
+                (existing.example != null || entry.example == null)))) {
       _notify('Already saved in your notebook');
       return;
     }
     final item = VocabularyEntry(
         word: word,
-        sentence: sentence,
+        sentence: existing?.sentence ?? sentence,
+        legacy: existing?.legacy ?? false,
         source: source,
+        example: existing?.example ?? entry?.example,
         meaning: entry?.meaning,
         ipa: entry?.ipa,
         part: entry?.part);
@@ -1489,10 +1634,211 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
-  Widget _repeatButton() => IconButton(
-      tooltip: 'Repeat current sentence',
-      onPressed: _sentences.isEmpty || _player == null ? null : _repeatSentence,
-      icon: const Icon(Icons.replay));
+  // Keep the tap position, even if opening the editor or pausing takes time.
+  ReadingNote _captureNote(VideoPlayerController player) {
+    // The reader samples the native clock more often than video_player
+    // refreshes its cached value. Save the time of the displayed highlight.
+    final position = _position;
+    final cue = _activeCue;
+    final excerpt = cue == null
+        ? ''
+        : cue.wordIndex == null
+            ? _lines[cue.lineIndex].text
+            : notebookSentence(_lines.map((l) => l.text).toList(),
+                cue.lineIndex, cue.wordIndex!);
+    return ReadingNote(
+        created: DateTime.now(),
+        media: _mediaName!,
+        bookKey: _book?.documentKey,
+        bookTitle: _bookTitle,
+        positionMs: position.inMilliseconds,
+        durationMs: player.value.duration.inMilliseconds,
+        excerpt: excerpt);
+  }
+
+  Future<bool> _writeNote(ReadingNote? old, ReadingNote? next) async {
+    final notes = _journal.notes;
+    final index = old == null ? 0 : notes.indexOf(old);
+    if (index < 0) return false;
+    if (old != null) notes.removeAt(index);
+    if (next != null) notes.insert(index, next);
+    if (await _saveJournal()) {
+      unawaited(_noteExport.update(notes));
+      return true;
+    }
+    if (next != null) notes.remove(next);
+    if (old != null) notes.insert(index, old);
+    return false;
+  }
+
+  Future<void> _editNote(ReadingNote note,
+      {bool create = false, bool dictate = false}) async {
+    final saved = await showDialog<bool>(
+        context: context,
+        barrierDismissible: false,
+        builder: (_) => NoteEditor(
+            note: note,
+            dictate: dictate,
+            save: (edited) => _writeNote(create ? null : note, edited)));
+    if (mounted && saved == true && create) _notify('Saved to My Notes');
+  }
+
+  Future<void> _newNote({bool dictate = false, bool quick = false}) async {
+    final player = _player;
+    if (player == null ||
+        _mediaName == null ||
+        _takingNote ||
+        _isScrubbingTimeline) {
+      return;
+    }
+    final note = _captureNote(player);
+    if (!await _canOpenJournal() ||
+        !mounted ||
+        player != _player ||
+        _takingNote) {
+      return;
+    }
+    if (quick) {
+      if (await _writeNote(null, note) && mounted) {
+        _notify('Passage saved to My Notes');
+      }
+      return;
+    }
+    _takingNote = true;
+    try {
+      _wasPlayingBeforeBackground = false;
+      await _pausePlayer(player);
+      if (!mounted || player != _player) return;
+      unawaited(_saveBookProgress());
+      await _editNote(note, create: true, dictate: dictate);
+    } catch (error) {
+      _showError('Could not open a note. $error');
+    } finally {
+      _takingNote = false;
+    }
+  }
+
+  Future<String> _exportAction(String action) async {
+    String? destination;
+    if (action == 'choose') {
+      final folder = await FilePicker.pickDirectory(
+          dialogTitle: 'Choose notes export folder',
+          androidOptions: const FilePickerAndroidOptions(
+              safOptions: AndroidSAFOptions(
+                  grant: AndroidSAFGrant.lifetime,
+                  accessMode: AndroidSAFAccessMode.readWrite,
+                  persistGrant: true,
+                  copyToCache: false)));
+      if (folder == null) return _noteExport.status;
+      if (!mounted) return '';
+      final label = folder.scheme == 'file'
+          ? folder.toFilePath()
+          : folder.pathSegments.last;
+      final yes = await showDialog<bool>(
+          context: context,
+          builder: (context) => AlertDialog(
+                  title: const Text('Export all reading notes?'),
+                  content: Text(
+                      'Folder: $label\n\nEach book gets a Notes.md file. Future edits and deletions update that file.'),
+                  actions: [
+                    TextButton(
+                        onPressed: () => Navigator.pop(context, false),
+                        child: const Text('Cancel')),
+                    FilledButton(
+                        onPressed: () => Navigator.pop(context, true),
+                        child: const Text('Enable export'))
+                  ]));
+      if (yes != true) return _noteExport.status;
+      destination = Platform.isMacOS
+          ? await NoteExport.channel
+              .invokeMethod<String>('bookmark', folder.toFilePath())
+          : folder.toString();
+      if (destination == null) throw StateError('Folder access failed');
+    }
+    await _noteExport.update(_journal.notes,
+        destination: destination, force: true, disconnect: action == 'off');
+    return _noteExport.status;
+  }
+
+  Future<void> _showNotes() async {
+    if (!await _canOpenJournal() || !mounted) return;
+    _takingNote = true;
+    ReadingNote? note;
+    try {
+      _wasPlayingBeforeBackground = false;
+      await _pausePlayer(_player);
+      await _saveBookProgress();
+      if (!mounted) return;
+      note = await showDialog<ReadingNote>(
+          context: context,
+          builder: (_) => NotesDialog(
+              export: _exportAction,
+              exportStatus: () => _noteExport.status,
+              notes: _journal.notes,
+              edit: _editNote,
+              remove: (item) => _writeNote(item, null)));
+    } catch (error) {
+      _showError('Could not open My Notes. $error');
+    } finally {
+      _takingNote = false;
+    }
+    if (!mounted || note == null) return;
+    if (note.bookKey != null &&
+        (_book?.documentKey != note.bookKey || _mediaName != note.media)) {
+      final book = _library.books.values
+          .where((b) => b.documentKey == note!.bookKey)
+          .firstOrNull;
+      if (book == null) {
+        _showError('Add this book to My Library again to revisit the passage.');
+        return;
+      }
+      await _openLibraryBook(previous: book, note: note);
+      // Opening the chapter already restores its timestamp and follows it.
+      return;
+    }
+    if (_player == null ||
+        _mediaName != note.media ||
+        _book?.documentKey != note.bookKey ||
+        _duration.inMilliseconds != note.durationMs) {
+      _showError(
+          'Open the original file “${note.media}” and tap the timestamp again.');
+      return;
+    }
+    await _seekFromControls(absolute: Duration(milliseconds: note.positionMs));
+    if (mounted) _scrollToActiveLine(returning: true);
+  }
+
+  Widget _noteActions({bool compact = false}) =>
+      Row(mainAxisSize: MainAxisSize.min, children: [
+        if (compact)
+          PopupMenuButton<bool>(
+              tooltip: 'Notes',
+              icon: const Icon(Icons.note_add_outlined),
+              onSelected: (quick) => _newNote(quick: quick),
+              itemBuilder: (_) => const [
+                    PopupMenuItem(value: true, child: Text('Quick capture')),
+                    PopupMenuItem(value: false, child: Text('Add note')),
+                  ])
+        else ...[
+          IconButton(
+              tooltip: 'Quick capture',
+              icon: const Icon(Icons.bookmark_add_outlined),
+              onPressed: () => _newNote(quick: true)),
+          IconButton(
+              tooltip: 'Add note',
+              icon: const Icon(Icons.note_add_outlined),
+              onPressed: _newNote),
+        ],
+        IconButton(
+            tooltip: 'Dictate note',
+            icon: const Icon(Icons.mic_none),
+            onPressed: () => _newNote(dictate: true)),
+      ]);
+
+  Widget _rewindButton() => IconButton(
+      tooltip: 'Rewind sentence',
+      onPressed: _sentences.isEmpty || _player == null ? null : _rewindSentence,
+      icon: const Icon(Icons.skip_previous_rounded));
 
   Widget _toolsMenu() => PopupMenuButton<String>(
       tooltip: 'Reading tools',
@@ -1510,6 +1856,8 @@ class _ReaderScreenState extends State<ReaderScreen>
                 : 'Sentence pause off');
           case 'focus':
             _toggleFocus();
+          case 'notes':
+            await _showNotes();
           case 'notebook':
             await _openNotebook();
           case 'stats':
@@ -1530,6 +1878,10 @@ class _ReaderScreenState extends State<ReaderScreen>
                 value: 'focus',
                 enabled: _lines.isNotEmpty && _player != null,
                 child: const Text('Focus mode')),
+            PopupMenuItem(
+                value: 'notes',
+                enabled: !_isTranscribing,
+                child: const Text('My Notes')),
             const PopupMenuItem(
                 value: 'notebook', child: Text('Vocabulary notebook')),
             PopupMenuItem(
@@ -1643,7 +1995,8 @@ class _ReaderScreenState extends State<ReaderScreen>
       if (_followPlayback && _focusWord == null) {
         if (force || _lineIndex != previousLine) {
           _scrollToActiveLine();
-        } else if (previousCue != _activeCue && _activeLineIsTall) {
+        } else if (previousCue != _activeCue &&
+            (_pageByPage || _activeLineIsTall)) {
           _scrollToActiveLine();
         }
       }
@@ -1691,10 +2044,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       GlobalObjectKey(_lines[index]),
       isCurrent: current,
       alignment: returning ? 0.35 : 0.08,
-      duration: returning || _isScrubbingTimeline
+      duration: returning ||
+              _isScrubbingTimeline ||
+              (_pageByPage && MediaQuery.disableAnimationsOf(context))
           ? Duration.zero
-          : Duration(milliseconds: (220 / _playbackSpeed.clamp(1, 2)).round()),
+          : transcriptFollowDuration(_playbackSpeed, pageByPage: _pageByPage),
       spokenWordKey: _spokenWordKey,
+      pageByPage: _pageByPage,
     );
     // Keep the action available if the viewport changed during layout.
     if (!visible && current() && !_isScrubbingTimeline) {
@@ -1716,16 +2072,18 @@ class _ReaderScreenState extends State<ReaderScreen>
 
   // Direct taps start at the selected word. Only bookmarks supply a lead-in.
   Future<void> _seekToCue(TranscriptCue start,
-      {TranscriptCue? focusWord, bool? autoplay}) async {
+      {TranscriptCue? focusWord,
+      bool? autoplay,
+      bool navigation = false}) async {
     final player = _player;
     if (player == null || _seekingPassage || _isScrubbingTimeline) return;
     _pausedSentence = null;
+    _jumpCue = null;
     _sleepExpired = false;
     final offset = _transcriptSyncOffsetMs;
     final duration = player.value.duration;
     final target = cuePlaybackPosition(start, offset);
-    final shouldPlay =
-        autoplay ?? (focusWord != null || player.value.isPlaying);
+    final shouldPlay = autoplay ?? (focusWord != null || _showPause);
     if (target >= duration ||
         (focusWord != null &&
             (focusWord.startMs - offset >= duration.inMilliseconds ||
@@ -1745,7 +2103,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       _error = null;
     });
     try {
-      await player.pause();
+      await _pausePlayer(player);
       if (!mounted || player != _player) return;
       final actual =
           await _seekAndConfirmPosition(player, target, toleranceMs: 40);
@@ -1753,6 +2111,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       final reached = cuePositionMatches(start, actual, offset);
       setState(() {
         _position = actual;
+        if (navigation && reached && !shouldPlay) _jumpCue = start;
         _followPlayback = true;
         _syncToPosition(actual);
         if (reached) _focusWord = focusWord;
@@ -1773,7 +2132,9 @@ class _ReaderScreenState extends State<ReaderScreen>
               'Could not show the selected word. Playback is paused. Try again.');
           return;
         }
-        await Future<void>.delayed(const Duration(milliseconds: 450));
+        if (shouldPlay) {
+          await Future<void>.delayed(const Duration(milliseconds: 450));
+        }
         if (!mounted || player != _player || _focusWord != focusWord) return;
         // A backend can report the requested position before its seek settles.
         final settled = await player.position;
@@ -1781,6 +2142,7 @@ class _ReaderScreenState extends State<ReaderScreen>
         if (settled == null || !cuePositionMatches(start, settled, offset)) {
           setState(() {
             _focusWord = null;
+            _jumpCue = null;
             _position = settled ?? player.value.position;
             _syncToPosition(_position);
           });
@@ -1845,38 +2207,56 @@ class _ReaderScreenState extends State<ReaderScreen>
     await _refreshPosition(force: true);
     if (!mounted || request != _scrollRequestId || _lines.isEmpty) return;
     setState(() {
-      _focusWord = null;
+      if (_jumpCue == null) _focusWord = null;
       _followPlayback = true;
     });
-    await _scrollToActiveLine(returning: true);
+    if (_focusWord != null) {
+      await revealTranscriptWord(_transcriptScrollController, _lines,
+          _focusWord!.lineIndex, _focusWordKey);
+    } else {
+      await _scrollToActiveLine(returning: true);
+    }
   }
 
-  Future<void> _togglePlayback() async {
+  Future<void> _setPlayback(bool play, {bool resumingApp = false}) async {
     final player = _player;
-    if (player == null) {
-      await _pickMedia();
+    if (player == null ||
+        _isLoading ||
+        _seekingPassage ||
+        _isScrubbingTimeline) {
       return;
     }
-    if (player.value.isPlaying) {
-      _positionReads.invalidate();
-      await player.pause();
+    _positionReads.invalidate();
+    try {
+      if (play) {
+        _pausedSentence = null;
+        _jumpCue = null;
+        _focusWord = null;
+        _sleepExpired = false;
+        if (!resumingApp) setState(() => _followPlayback = true);
+        // video_player restarts a completed file at zero on play().
+        await player.play();
+      } else {
+        await _pausePlayer(player);
+      }
+      if (!mounted || player != _player) return;
       await _refreshPosition(force: true);
-      await _saveBookProgress();
-    } else {
-      _pausedSentence = null;
-      _sleepExpired = false;
-      setState(() => _followPlayback = true);
-      await player.play();
-      await _refreshPosition(force: true);
+      if (!play && player == _player) await _saveBookProgress();
+    } catch (error) {
+      if (!mounted || player != _player) return;
+      _showError('Could not ${play ? "play" : "pause"} the media. $error');
     }
-    if (mounted) setState(() {});
   }
 
-  Future<void> _seekBy(int seconds) async {
+  Future<void> _seekBy(int seconds) => _seekFromControls(deltaSeconds: seconds);
+
+  Future<void> _seekFromControls(
+      {int deltaSeconds = 0, Duration? absolute}) async {
     final player = _player;
     if (player == null || _seekingPassage || _isScrubbingTimeline) return;
     _pausedSentence = null;
-    final resume = player.value.isPlaying;
+    _jumpCue = null;
+    final resume = _showPause;
     _positionReads.invalidate();
     _scrollRequestId++;
     setState(() {
@@ -1885,12 +2265,14 @@ class _ReaderScreenState extends State<ReaderScreen>
       _error = null;
     });
     try {
-      if (resume) await player.pause();
+      if (resume) await _pausePlayer(player);
       if (!mounted || player != _player) return;
       final current = await player.position;
       if (!mounted || player != _player) return;
       if (current == null) throw StateError('No playback position');
-      final target = skipTarget(current, player.value.duration, seconds);
+      final target = absolute == null
+          ? skipTarget(current, player.value.duration, deltaSeconds)
+          : skipTarget(absolute, player.value.duration, 0);
       await _seekInMedia(player, target, resume);
     } catch (error) {
       if (mounted && player == _player) {
@@ -1943,7 +2325,7 @@ class _ReaderScreenState extends State<ReaderScreen>
       if (running == null ||
           !positionAfterRestartMatches(
               actual, running, elapsed.elapsed, player.value.playbackSpeed)) {
-        await player.pause();
+        await _pausePlayer(player);
         if (!mounted || player != _player) return;
         final landed = await player.position;
         if (!mounted || player != _player) return;
@@ -1960,7 +2342,9 @@ class _ReaderScreenState extends State<ReaderScreen>
         _position = running;
         _syncToPosition(running);
       });
-      if (_lineIndex != lineBeforeRestart) _scrollToActiveLine();
+      if (!_backgroundTransitionHandled && _lineIndex != lineBeforeRestart) {
+        _scrollToActiveLine();
+      }
     }
     unawaited(_saveBookProgress());
   }
@@ -1976,13 +2360,14 @@ class _ReaderScreenState extends State<ReaderScreen>
     _positionReads.invalidate();
     _focusWord = null;
     _pausedSentence = null;
-    _wasPlayingBeforeTimelineScrub = player.value.isPlaying;
+    _jumpCue = null;
+    _wasPlayingBeforeTimelineScrub = _showPause;
     setState(() {
       _isScrubbingTimeline = true;
       _followPlayback = true;
     });
     if (_wasPlayingBeforeTimelineScrub) {
-      _timelinePauseFuture = player.pause();
+      _timelinePauseFuture = _pausePlayer(player);
       unawaited(_timelinePauseFuture);
     }
   }
@@ -2037,9 +2422,13 @@ class _ReaderScreenState extends State<ReaderScreen>
     _journalTimer?.cancel();
     _stopListening();
     _pausedSentence = null;
+    _jumpCue = null;
     _sentences = [];
     final old = _player;
     old?.removeListener(_trackListening);
+    old?.removeListener(_onPlaybackChanged);
+    _showPause = false;
+    _androidPlayback?.clear();
     _player = null;
     await old?.dispose();
     final temporaryFile = _temporaryMediaFile;
@@ -2104,6 +2493,7 @@ class _ReaderScreenState extends State<ReaderScreen>
   @override
   void dispose() {
     WidgetsBinding.instance.removeObserver(this);
+    _androidPlayback?.dispose();
     _sleepTimer?.cancel();
     unawaited(_setScreenAwake(false));
     _positionTimer?.cancel();
@@ -2148,14 +2538,9 @@ class _ReaderScreenState extends State<ReaderScreen>
                         tooltip: 'Exit focus mode',
                         onPressed: _toggleFocus,
                         icon: const Icon(Icons.fullscreen_exit)),
-                    IconButton(
-                        tooltip:
-                            player?.value.isPlaying == true ? 'Pause' : 'Play',
-                        onPressed: _togglePlayback,
-                        icon: Icon(player?.value.isPlaying == true
-                            ? Icons.pause
-                            : Icons.play_arrow)),
-                    _repeatButton(),
+                    _playbackButton(compact: true),
+                    _rewindButton(),
+                    _noteActions(),
                   ])
                 else
                   _buildControls(),
@@ -2241,9 +2626,9 @@ class _ReaderScreenState extends State<ReaderScreen>
           Expanded(
             child: SliderTheme(
               data: SliderTheme.of(context).copyWith(
-                activeTrackColor: Colors.white,
+                activeTrackColor: Theme.of(context).colorScheme.primary,
                 inactiveTrackColor: Colors.white.withValues(alpha: 0.35),
-                thumbColor: Colors.white,
+                thumbColor: Theme.of(context).colorScheme.primary,
                 overlayColor: Colors.white.withValues(alpha: 0.12),
                 trackHeight: 2,
                 thumbShape: const RoundSliderThumbShape(enabledThumbRadius: 5),
@@ -2319,9 +2704,10 @@ class _ReaderScreenState extends State<ReaderScreen>
               final lineIndex = index;
               final isCurrent = lineIndex == _lineIndex;
               final line = _lines[lineIndex];
-              final lineFontSize = isCurrent || _matchTranscriptLineSizes
-                  ? _currentLineFontSize
-                  : _currentLineFontSize * (25 / 31);
+              final lineFontSize =
+                  isCurrent || _pageByPage || _matchTranscriptLineSizes
+                      ? _currentLineFontSize
+                      : _currentLineFontSize * (25 / 31);
               final lineColor = _colorFromHex(
                 isCurrent
                     ? _currentLineColor
@@ -2343,9 +2729,14 @@ class _ReaderScreenState extends State<ReaderScreen>
                       style: TextStyle(
                         fontSize: lineFontSize,
                         height: 1.35,
-                        fontWeight:
-                            isCurrent ? FontWeight.w700 : FontWeight.w600,
+                        fontWeight: isCurrent || _pageByPage
+                            ? FontWeight.w700
+                            : FontWeight.w600,
                         color: lineColor,
+                        decoration: _jumpCue?.lineIndex == lineIndex &&
+                                _jumpCue?.wordIndex == null
+                            ? TextDecoration.underline
+                            : null,
                       ),
                       children: _lineSpans(
                         line,
@@ -2405,12 +2796,13 @@ class _ReaderScreenState extends State<ReaderScreen>
       final style = TextStyle(
         fontSize: fontSize,
         height: 1.35,
-        fontWeight: isCurrent ? FontWeight.w700 : FontWeight.w600,
+        fontWeight:
+            isCurrent || _pageByPage ? FontWeight.w700 : FontWeight.w600,
         color: wordColor,
         decoration: isFocusWord ? TextDecoration.underline : null,
         decorationColor: isFocusWord ? wordColor : null,
         decorationThickness: isFocusWord ? 2 : null,
-        backgroundColor: isActiveWord ? const Color(0x55290000) : null,
+        backgroundColor: isActiveWord ? const Color(0x33645CBB) : null,
       );
       if (cue == null) return TextSpan(text: value);
       return WidgetSpan(
@@ -2464,9 +2856,14 @@ class _ReaderScreenState extends State<ReaderScreen>
               subtitle: Text('Line ${line.index + 1}'),
             ),
             ListTile(
-              leading: const Icon(Icons.volume_up_outlined),
-              title: const Text('Play from this word'),
+              leading: const Icon(Icons.my_location),
+              title: const Text('Go to this word'),
               onTap: () => Navigator.pop(context, 'seek'),
+            ),
+            ListTile(
+              leading: const Icon(Icons.skip_previous_rounded),
+              title: const Text('Go to sentence start'),
+              onTap: () => Navigator.pop(context, 'sentence'),
             ),
             ListTile(
               leading: Icon(
@@ -2504,7 +2901,10 @@ class _ReaderScreenState extends State<ReaderScreen>
           cue: cue,
         );
       case 'seek':
-        await _seekToCue(cue, focusWord: cue);
+        await _jumpTo(cue);
+      case 'sentence':
+        final sentence = sentenceAt(_sentences, cue.startMs);
+        if (sentence != null) await _jumpTo(_cues[sentence.first]);
       case 'define':
         await showDialog<void>(
           context: context,
@@ -2667,13 +3067,14 @@ class _ReaderScreenState extends State<ReaderScreen>
               Expanded(
                 child: SelectableText(
                   message,
-                  style: const TextStyle(color: Color(0xFFFFE0B2)),
+                  style: TextStyle(color: Theme.of(context).colorScheme.error),
                 ),
               ),
               IconButton(
                 tooltip: 'Dismiss error',
                 onPressed: () => setState(() => _error = null),
-                icon: const Icon(Icons.close, color: Color(0xFFFFE0B2)),
+                icon: Icon(Icons.close,
+                    color: Theme.of(context).colorScheme.error),
               ),
             ],
           ),
@@ -2709,7 +3110,7 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
     final word = wordAt(hit);
     await _seekToCue(word ?? firstCues[hit.line]!,
-        focusWord: word, autoplay: player.value.isPlaying);
+        focusWord: word, autoplay: _showPause);
   }
 
   Future<void> _changeSpeed(double speed) async {
@@ -2738,10 +3139,50 @@ class _ReaderScreenState extends State<ReaderScreen>
     }
   }
 
+  Widget _playbackButton({required bool compact}) {
+    // Capture the action shown in this frame. A native event between build
+    // and tap must never turn a visible Pause button into a play command.
+    final playing = _showPause;
+    final label = playing ? 'Pause' : 'Play';
+    final action = _player == null ? _pickMedia : () => _setPlayback(!playing);
+    if (compact) {
+      return IconButton.filledTonal(
+        tooltip: label,
+        iconSize: 32,
+        constraints: const BoxConstraints.tightFor(width: 56, height: 56),
+        onPressed: action,
+        icon: Icon(playing ? Icons.pause : Icons.play_arrow),
+      );
+    }
+    return Tooltip(
+        message: label,
+        child: SizedBox(
+            width: 72,
+            height: 72,
+            child: FilledButton(
+              onPressed: action,
+              style: FilledButton.styleFrom(
+                  backgroundColor: Theme.of(context).colorScheme.primary,
+                  foregroundColor: Theme.of(context).colorScheme.onPrimary,
+                  shape: const CircleBorder(),
+                  padding: EdgeInsets.zero),
+              child: _isLoading
+                  ? const SizedBox.square(
+                      dimension: 22,
+                      child: CircularProgressIndicator(strokeWidth: 2))
+                  : playing
+                      ? const Icon(Icons.pause, size: 42)
+                      : const CustomPaint(
+                          size: Size(42, 42),
+                          painter: _CenteredPlayTrianglePainter()),
+            )));
+  }
+
   Widget _buildControls() {
-    final playing = _player?.value.isPlaying ?? false;
+    final width = MediaQuery.sizeOf(context).width;
+    final side = width < 400 ? 8.0 : 20.0;
     return Padding(
-      padding: const EdgeInsets.fromLTRB(20, 4, 20, 20),
+      padding: EdgeInsets.fromLTRB(side, 4, side, 20),
       child: Column(
         mainAxisSize: MainAxisSize.min,
         children: [
@@ -2766,13 +3207,21 @@ class _ReaderScreenState extends State<ReaderScreen>
                             ],
                           )
                         : Platform.isMacOS
-                            ? FilledButton.tonalIcon(
-                                onPressed: _generateTranscript,
-                                icon: const Icon(Icons.auto_awesome),
-                                label: const Text('Generate transcript'),
-                              )
+                            ? width < 560
+                                ? IconButton(
+                                    tooltip: 'Generate transcript',
+                                    onPressed: _generateTranscript,
+                                    icon: const Icon(Icons.auto_awesome))
+                                : FilledButton.tonalIcon(
+                                    onPressed: _generateTranscript,
+                                    icon: const Icon(Icons.auto_awesome),
+                                    label: const Text('Generate transcript'),
+                                  )
                             : const SizedBox.shrink(),
                   ),
+                  if (_player != null && !_isTranscribing)
+                    _noteActions(
+                        compact: width < (Platform.isMacOS ? 370 : 320)),
                   IconButton(
                     tooltip: 'Search transcript',
                     onPressed:
@@ -2856,44 +3305,14 @@ class _ReaderScreenState extends State<ReaderScreen>
               child: Row(
                 mainAxisSize: MainAxisSize.min,
                 children: [
-                  _repeatButton(),
+                  _rewindButton(),
                   IconButton(
                     tooltip: 'Back 10 seconds',
                     onPressed: _player == null ? null : () => _seekBy(-10),
                     icon: const Icon(Icons.replay_10, size: 34),
                   ),
                   const SizedBox(width: 12),
-                  SizedBox(
-                    width: 72,
-                    height: 72,
-                    child: FilledButton(
-                      onPressed: _togglePlayback,
-                      style: FilledButton.styleFrom(
-                        backgroundColor: Colors.white,
-                        foregroundColor: Colors.black,
-                        shape: const CircleBorder(),
-                        padding: EdgeInsets.zero,
-                      ),
-                      child: _isLoading
-                          ? const SizedBox(
-                              width: 22,
-                              height: 22,
-                              child: CircularProgressIndicator(strokeWidth: 2),
-                            )
-                          : SizedBox(
-                              width: 42,
-                              height: 42,
-                              child: Center(
-                                child: playing
-                                    ? const Icon(Icons.pause, size: 42)
-                                    : const CustomPaint(
-                                        size: Size(42, 42),
-                                        painter: _CenteredPlayTrianglePainter(),
-                                      ),
-                              ),
-                            ),
-                    ),
-                  ),
+                  _playbackButton(compact: false),
                   const SizedBox(width: 12),
                   IconButton(
                     tooltip: 'Forward 10 seconds',
@@ -2928,7 +3347,7 @@ class _CenteredPlayTrianglePainter extends CustomPainter {
     canvas.drawPath(
       triangle,
       Paint()
-        ..color = Colors.black
+        ..color = _colorFromHex(ReadingTheme.darkViolet)
         ..style = PaintingStyle.fill,
     );
   }
@@ -2938,6 +3357,11 @@ class _CenteredPlayTrianglePainter extends CustomPainter {
 }
 
 const _readingPalette = <String>[
+  ReadingTheme.darkViolet,
+  ReadingTheme.indigo,
+  ReadingTheme.softViolet,
+  ReadingTheme.lavender,
+  ReadingTheme.paleViolet,
   '#FFFFFF',
   '#E0E0E0',
   '#9E9E9E',
@@ -3630,6 +4054,12 @@ Future<WordBookmark?> showBookmarkEditor(
   return (word: word, start: start);
 }
 
+Duration transcriptFollowDuration(double speed, {required bool pageByPage}) {
+  // Give page turns time to ease in and out, even with faster narration.
+  final ms = pageByPage ? 800 / speed.clamp(1, 1.6) : 220 / speed.clamp(1, 2);
+  return Duration(milliseconds: ms.round());
+}
+
 // A lazy list only mounts nearby rows. Narrow the scroll range using actual
 // mounted rows, then align the exact word, even if its line wraps.
 Future<bool> revealTranscriptWord(
@@ -3641,6 +4071,7 @@ Future<bool> revealTranscriptWord(
   double alignment = 0.5,
   Duration duration = Duration.zero,
   GlobalKey? spokenWordKey,
+  bool pageByPage = false,
 }) async {
   var lower = 0.0;
   var upper = double.infinity;
@@ -3655,11 +4086,47 @@ Future<bool> revealTranscriptWord(
     if (row != null && row.mounted) {
       final height = controller.position.viewportDimension;
       final tall = (row.findRenderObject() as RenderBox).size.height > height;
-      final target = tall ? spokenWordKey?.currentContext ?? row : row;
+      final target =
+          tall || pageByPage ? spokenWordKey?.currentContext ?? row : row;
+      var turningPage = false;
+      if (pageByPage) {
+        // Measure the spoken word, not the whole SRT block. One block can
+        // wrap onto several visual rows, even across a page boundary.
+        final box = target.findRenderObject() as RenderBox;
+        final viewport = RenderAbstractViewport.of(box);
+        final top = box.localToGlobal(Offset.zero, ancestor: viewport).dy;
+        final bottom = top + box.size.height;
+        if (top >= -1 && bottom <= height + 1) {
+          // Leave space for the next words. Limit the lead on short screens
+          // and for line-only subtitles that occupy several visual rows.
+          final lead = (box.size.height * 1.8).clamp(height * 0.2, height / 3);
+          if (bottom < height - lead - 1 ||
+              top < height * 0.3 ||
+              controller.position.extentAfter <= 1) {
+            return true;
+          }
+          // New word cues arrive during a page turn. Let the original
+          // animation finish instead of restarting its acceleration.
+          if (duration != Duration.zero &&
+              controller.position.isScrollingNotifier.value) {
+            return true;
+          }
+          turningPage = true;
+        }
+      }
+      // Only a visible passage can afford a slow turn. Catch up quickly if
+      // the speaker has already reached a word outside the viewport.
+      const catchUp = Duration(milliseconds: 180);
       await Scrollable.ensureVisible(target,
-          alignment: tall && target == row ? 0 : alignment,
-          duration: duration,
-          curve: Curves.easeInOutCubic);
+          alignment: turningPage
+              ? 0.18
+              : tall && target == row
+                  ? 0
+                  : alignment,
+          duration: pageByPage && !turningPage && duration > catchUp
+              ? catchUp
+              : duration,
+          curve: turningPage ? Curves.easeInOutSine : Curves.easeInOutCubic);
       if (isCurrent?.call() == false) return false;
       await WidgetsBinding.instance.endOfFrame;
       if (isCurrent?.call() == false || !controller.hasClients) return false;

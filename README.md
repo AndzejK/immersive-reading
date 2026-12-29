@@ -2,8 +2,11 @@
 
 Immersive Reading is a Flutter app for listening to local audio or video while following a synchronized SRT transcript. The transcript stays readable on screen, highlights the word being spoken when word-level timestamps are available, and lets you jump playback by tapping a line.
 
+Start with the [reader guide](docs/reader-guide.md) for your first audiobook, reading settings, notes and troubleshooting.
+
 ## Features
 
+- [My Notes](#my-notes) saves timestamped passages and lets you add typed or dictated thoughts while reading.
 - Select local audio or video files and load an existing SRT transcript.
 - Use [My Library](#my-library) to switch between audiobooks. Add one folder per book and keep a separate listening position for each. Chapters are sorted naturally (`Chapter 2` before `Chapter 10`) and can be selected from the chapter menu.
 - Automatically pair `Chapter.mp3` with `Chapter.srt`. The app also recognizes generated names such as `Chapter_color.srt` and `Chapter_transcript.srt`; an exact `Chapter.srt` match takes priority. Unmatched chapters can be assigned an SRT from the subtitle button.
@@ -12,12 +15,14 @@ Immersive Reading is a Flutter app for listening to local audio or video while f
 - On macOS, generate a word-timed transcript with the bundled Whisper helper.
 - Use the **10-second back and forward buttons** to skip in media time. Skips and timeline drags keep your **Highlight timing** adjustment. The reader checks the player position before and after resuming. If the player jumps again on restart, playback pauses at the reported position so you can retry. A paused player stays paused. Skips stop at the beginning or end of the file.
 - Keep the display awake while the app is in the foreground, so the reading screen does not dim or sleep during playback.
-- Scroll the transcript manually and tap a line to seek to its SRT start time. For a timed word, choose **Play from this word**. The reader brings the word into view, briefly underlines it and checks the audio position before playing from its adjusted cue. If the seek misses, playback stays paused so you can retry. Manual scrolling pauses auto-follow. Tap a line or **Follow playback** to return to the spoken line.
+- Scroll the transcript manually and tap a line to seek to its SRT start time. For a timed word, choose **Go to this word** or **Go to sentence start**. The reader checks the adjusted cue, underlines the destination and stays paused until you press Play by default. If the seek misses, playback stays paused so you can retry. Manual scrolling pauses auto-follow. Tap a line or **Follow playback** to return to the spoken line.
 - Open **Reading settings** with the tune button. Switch tabs to compare changes in the sample transcript. **Save settings** applies the whole draft. **Cancel** discards it, including live timing changes.
 - In **Text**, adjust **Text size**, choose **All equal** or **Larger current line**, and choose **Left aligned** or **Justified**. Justification spreads words across wrapped lines except the last row. Expand **Reading themes** to save or apply a look.
+- Under **Text → Auto-scroll**, **Keep near top** retains the original follow behavior. Select **Page by page** and save to let the highlight travel down the screen. As the highlight approaches the bottom, the page glides up early enough to show the next lines. The transition takes about 0.8 seconds at normal speed and shortens at faster speeds. The reader skips the animation when the system requests reduced motion. This mode keeps text size and weight consistent so lines stay in place. Switching back restores your line-size choice. With line-only SRTs, the reader follows whole cues.
 - In **Highlighting**, choose **One color** to follow the current line without coloring individual words. **Word by word** highlights spoken words as they play when the transcript has word timestamps. For **Previous lines**, choose **Custom color** or reuse the **Highlight color**.
 - Expand **Customize colors** in **Highlighting** to edit the colors used by your selections. Choose a preset, paste a hex code such as `#12AB34` into **Current color**, or use **Edit custom color** for sliders. The highlight color also applies to newly generated SRTs.
-- In **Playback**, enable **Play in background** to keep listening when you leave the app. Otherwise, playback pauses and resumes when you return. Android may still stop the app under memory pressure because the prototype lacks a media playback service.
+- In **Playback**, choose **Stay paused** (default) or **Play immediately** after word and sentence jumps. This also controls sentence rewind in Focus mode. Bookmarks, line taps and timeline controls keep their existing behavior.
+- In **Playback**, enable **Play in background** to keep listening when you leave the app. Otherwise, playback pauses and resumes when you return. On Android this also enables notification and lock-screen media controls.
 - In **Highlighting**, find **Highlight timing**. Tap the circle to view the transcript while adjusting. In the compact toolbar, **−** delays the highlight by 30 ms and **+** advances it by 30 ms per tap. Tap **+** when the voice is ahead. Both sliders move in 100 ms steps. The full panel retains 5 ms buttons for fine adjustment. Changes preview live within ±10,000 ms. Tap the checkmark to save, the close icon to cancel or the tune icon to restore the full panel.
 - The app remembers the most recently selected folder for the next file picker.
 - Generated SRT files default to `<media-name>_color.srt`. If saving is canceled or fails, the transcript remains available for the session with a **Save transcript** action.
@@ -29,7 +34,7 @@ Immersive Reading is a Flutter app for listening to local audio or video while f
 3. Press play. The active transcript line follows playback and the current word is highlighted when the SRT has word-level cues.
 4. To revisit a passage, scroll the transcript and tap the line. Playback seeks to its first cue and preserves the current play/pause state.
 5. After scrolling away, tap **Follow playback** to return to the spoken line without seeking or changing play/pause. The reader checks the latest playback position and applies your highlight timing adjustment. For a line taller than the screen, it follows the timed word when available.
-6. Tap a word to play from it, correct it, or add/remove its bookmark. In **Correct word**, choose **Save correction** to apply a single word or **Cancel** to keep the original. In **Bookmarked words**, select a word and confirm **Yes** to bring it into view and start up to three timed words earlier. A temporary underline marks the bookmark during the lead-in. Playback stays paused if the player cannot reach the requested position. Use the remove icons and press **Save** to commit removals or **Close** to discard them. Finish pending edits before selecting a bookmark for playback.
+6. Tap a word to jump to it or its sentence, correct it, or add/remove its bookmark. In **Correct word**, choose **Save correction** to apply a single word or **Cancel** to keep the original. In **Bookmarked words**, select a word and confirm **Yes** to bring it into view and start up to three timed words earlier. A temporary underline marks the bookmark during the lead-in. Playback stays paused if the player cannot reach the requested position. Use the remove icons and press **Save** to commit removals or **Close** to discard them. Finish pending edits before selecting a bookmark for playback.
 7. Open the tune/settings button to change reading colors or adjust **Highlight timing**. Positive timing values advance the highlight; use **Reset** to return to 0 ms.
 
 The app uses SRT cue times to synchronize displayed words with the media timeline. It does not modify or copy source media. When an SRT is attached to a book chapter, the app keeps a small copy in its Application Support folder so the pairing persists. Book progress and folder access details are also stored there. macOS uses a security-scoped folder bookmark; Android uses a persistent Storage Access Framework folder grant.
@@ -42,7 +47,7 @@ Open **My Library** from the book icon in the header. Opening the library pauses
 - Selecting the same folder again refreshes its chapter list. The reader matches your saved chapter by filename, so inserting earlier chapters preserves your place. Different folders can have the same title.
 - Finishing the final chapter moves the book into **Completed**. Expand that section to revisit it. The three-dot menu lets you mark a book complete, move it back to **Continue reading**, or **Start from beginning** after confirmation.
 - For a disconnected drive, reconnect it and tap the book again. For a moved folder or lost permission, use **Locate folder** in the three-dot menu and select the original book. The saved chapter filename must still exist. If a chapter was renamed, restore its name or restart the book.
-- **Remove from library** asks for confirmation and removes the entry and saved position. It leaves source files, app-managed transcripts and word bookmarks in place.
+- **Remove from library** asks for confirmation and removes the entry and saved position. It leaves source files, app-managed transcripts, word bookmarks and reading notes in place.
 
 The app reads the previous single-book save automatically and writes the new library to `audiobook_progress.json` in Application Support on the next successful save. Only the book still present in the old file can be recovered. Progress saves every five seconds, on pause and when leaving the app. Each new attached or generated transcript has a separate storage location.
 
@@ -52,17 +57,49 @@ Open the menu at the top left. Two frequently used actions sit beside the playba
 
 | Feature | How to use it |
 | --- | --- |
-| Repeat current sentence | Tap the single circular arrow to the left of the 10-second controls. Playback starts at the beginning of the current sentence and continues. After a sentence pause this replays the sentence you just heard. |
-| Pause after each sentence | Turn it on in the menu. Press Play to continue after each pause or tap Repeat to practice again. Turn it off in the same menu. This is a foreground, session-only setting. |
-| Focus mode | Choose **Focus mode** to hide the header and timeline. Exit, Play/Pause and Repeat stay at the bottom. |
+| Rewind sentence | Tap the previous icon left of the 10-second controls to return to the start of the current sentence. At a sentence start, tap again to step back one sentence. After an automatic sentence pause, the first tap returns to the sentence you just heard. |
+| Pause after each sentence | Turn it on in the menu. Press Play to continue after each pause or rewind the sentence to practice again. Turn it off in the same menu. This is a foreground, session-only setting. |
+| Focus mode | Choose **Focus mode** to hide the header and timeline. Exit, Play/Pause, Rewind sentence and the note buttons stay at the bottom. You can pause while audio buffers. At the end, Play restarts the current file. |
 | Sleep timer | Tap the moon at the right of the player and choose 5–90 minutes. Reopen it to see the minutes remaining, change the timer or turn it off. It counts elapsed time even while paused and resets when the app closes. |
 | Reading themes | Choose **Reading themes** or expand that section in settings. Adjust the colors and text layout, then tap **Save current theme**, enter a name and tap **Add theme**. Tap a saved name to apply it or the bin to remove it. **Save settings** keeps the changes and **Cancel** discards them. Themes leave timing, transcription and background audio unchanged. |
-| Vocabulary notebook | Tap a timed word → **Definition** → **Save to notebook**. The app saves the sentence, source, meaning and IPA when available. If lookup fails, you can still save the word and sentence. Open the notebook from the menu to search words and sentences offline. Use the bin and **Save** to remove entries. **Close** discards removals. |
+| Vocabulary notebook | Tap a timed word → **Definition** → **Save to notebook**. The app saves the sentence, source, meaning and IPA when available. If lookup fails, you can still save the word and sentence. Open the notebook from the menu to search words, passages and examples offline. Use the bin and **Save** to remove entries. **Close** discards removals. |
 | Reading statistics | Open the menu to see listening time, distinct audiobook chapters that reached the end and unique words currently in the notebook. Time counts at real speed while the player reports playing without buffering. Skipping and increasing speed do not add extra time. |
 
 Sentence controls use transcript punctuation, cue timestamps and the highlight timing adjustment. With no sentence punctuation, each transcript block acts as one sentence. If several sentences share one SRT timestamp the reader can only replay or pause at a timed boundary. Abbreviations, incomplete punctuation and inaccurate timestamps can affect detection. The last sentence runs to the end of the media so chapter confirmation still works.
 
-Themes are stored in `reader_colors.json`. Notebook entries and statistics are stored locally in `reading_journal.json` in Application Support. Statistics start when you use this version. Background timer accuracy depends on the operating system allowing the app to run. The app checks for an expired timer on return.
+Themes are stored in `reader_colors.json`. Reading notes, vocabulary entries and statistics are stored locally in `reading_journal.json` in Application Support. Statistics start when you use this version. Background timer accuracy depends on the operating system allowing the app to run. The app checks for an expired timer on return.
+
+### Vocabulary examples
+
+**From the book** shows the sentence around the selected word using the displayed transcript, including corrections. Long passages are shortened around that word. For older entries with repeated phrases, expand **Original saved text** to check the unedited passage. Cleanup is an estimate and can hide intentional repetition.
+
+**Example** shows a usage sentence when the dictionary provides one for the returned definition. It may use a different sense from the book. Use **Add example** or **Edit example** to write a simpler sentence offline. Tap **Apply**, then **Save** in the notebook. **Close** discards pending changes. Only the lookup word goes to the dictionary.
+
+## My Notes
+
+While listening in normal or Focus mode, choose one of the following controls. On narrow screens, open the note button to see **Quick capture** and **Add note**.
+
+| Control | What happens |
+| --- | --- |
+| **Quick capture** (bookmark with a plus) | Saves the current moment without interrupting playback. Add your thoughts later with the pencil in **My Notes**. |
+| **Add note** (page with a plus) | Pauses playback and opens an editor. Type or use your keyboard's dictation. |
+| **Dictate note** (microphone) | Pauses playback and starts on-device dictation. Wait for **Listening…**, speak, then tap **Stop dictation** if needed. Review the text, correct it or tap **Dictate** to append another thought. |
+
+**Save note** keeps the note and **Discard** cancels the edit. Playback stays paused until you press Play. The time is captured when you tap the control. With word timings, the note includes an excerpt around the highlighted word. With line timings it includes the current line. You can also save a timestamp without a transcript.
+
+Open **Reading tools → My Notes** to search your writing, passages, book titles and filenames. Expand a book to see the newest notes first, with the chapter, date and time. Tap a timestamp to reopen a library chapter and return to the passage paused. For a standalone file, open the original media first. Standalone notes are grouped by filename and duration, so two files with the same name and length share a group. Use the pencil to edit or the bin to delete after confirmation.
+
+### Export notes to a folder
+
+Open **My Notes → Export notes → Choose export folder…**. Select a writable folder and confirm **Enable export**. On macOS you can choose a folder in Google Drive for desktop. On Android the folder picker can use providers that offer writable folder access. If Drive is absent, choose a local destination or a compatible folder-sync provider.
+
+The app writes one Markdown file per book, with chapters, timestamps, excerpts and your thoughts. A suffix distinguishes books with the same title. Saving, editing or deleting a note refreshes its export. The export menu shows the latest folder write or a retry message. Use **Export now** after reconnecting, or reopen the app. **Turn off automatic export** leaves your copies in place. Edit notes in the app because the next export can replace edits made directly in `Notes.md`. Upload timing depends on your separately configured storage provider.
+
+### Microphone and privacy
+
+The app requests microphone access only when you use its microphone button. On macOS, also allow speech recognition. The built-in mic needs on-device recognition for the system language on Android 12 or later or a supported Mac. If it is unavailable, you can still type or use keyboard dictation, which follows your keyboard's own privacy settings.
+
+The app saves note text and passage information locally. It keeps no audio recording and has no cloud speech fallback. Going to the background stops in-app dictation. A session can end automatically after a pause in speech or after two minutes. Review any partial text and tap **Save note** to keep it.
 
 ## Search the current chapter
 
@@ -122,6 +159,16 @@ The build script creates an isolated packager environment under `build/`, packag
 
 Android supports single files and audiobook folders with existing SRTs. Whisper transcription remains macOS-only. On Android, choose a folder that contains the chapter files directly; nested subfolders are not scanned.
 
+### Notification and lock-screen controls
+
+1. Open **Reading settings → Playback**, turn on **Play in background** and tap **Save settings**.
+2. Start playing a file or chapter. Pull down the notification panel or lock the phone. The media card can show the file name and book title. Its layout and lock-screen visibility depend on the Android version and device settings.
+3. Use **Play/Pause**, **Back 10 seconds** or **Forward 10 seconds**. Skipping while paused keeps playback paused. Drag the progress bar where supported. Tap the card to return to the reader.
+
+The app keeps the controls available for up to five minutes after pausing. Press Play in the app to bring them back. Turning off background playback or removing the app from Recents stops the service. The service uses the reader's existing player and cannot continue after Android terminates the app. No separate audio copy is created.
+
+### Build and run
+
 With Android Studio and the Android SDK installed, connect a phone with USB debugging enabled, then run:
 
 ```sh
@@ -155,7 +202,9 @@ The APK is written to `build/app/outputs/flutter-apk/app-debug.apk`.
 - `lib/library_dialog.dart` displays the library and book actions.
 - `lib/book_library.dart`: audiobook chapter data, filename pairing, and natural chapter ordering.
 - `android/app/src/main/kotlin/com/example/immersive_reading/MainActivity.kt`: Android display-awake support and Storage Access Framework folder listing/SRT reading.
+- `lib/android_playback.dart` connects the active player to Android’s `PlaybackService.kt` for notification, lock-screen and headset commands.
 - `macos/Runner/MainFlutterWindow.swift`: display-awake support and macOS security-scoped audiobook folder bookmarks.
+- `lib/reading_note.dart` stores note metadata and groups search results. `lib/note_dialogs.dart` handles editing, dictation and browsing. Android's `NoteDictation.kt` and macOS's `MainFlutterWindow.swift` provide on-device speech recognition.
 - `lib/reading_tools.dart` handles sentence detection, reading themes and the local reading journal.
 - `lib/reading_dialogs.dart` contains the reading tool dialogs.
 - `lib/reading_settings.dart` contains the tabbed settings dialog, preview and compact timing toolbar.
@@ -164,6 +213,7 @@ The APK is written to `build/app/outputs/flutter-apk/app-debug.apk`.
 - `tool/build_whisper_helper.sh`: builds and signs the self-contained helper.
 - `macos/Runner/DebugProfile.entitlements` and `macos/Runner/Release.entitlements`: sandbox access for user-selected files and outbound connections used to download Whisper models.
 - `test/audiobook_library_test.dart` covers migration, switching books, folder relocation and overlapping saves.
+- `test/reader_playback_test.dart` exercises both playback layouts with a simulated native player, including buffering, navigation, background transitions and completion.
 - `test/reader_dialog_test.dart` covers the library, settings and playback controls.
 - `test/transcript_test.dart`: transcript parsing and grouping tests.
 

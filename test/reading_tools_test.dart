@@ -24,6 +24,20 @@ void main() {
     expect(sentenceAt(sentences, -1)!.first, 0);
     expect(sentenceAt([], 0), isNull);
   });
+  test('rewind steps through short sentences and stops at the first', () {
+    final sentences = groupSentences([
+      (text: 'Wait.', line: 0, start: 100, end: 500),
+      (text: 'Really?', line: 0, start: 500, end: 800),
+      (text: 'Yes.', line: 1, start: 800, end: 1200),
+    ]);
+    expect(rewindTarget(sentences, 1000), sentences.last);
+    expect(rewindTarget(sentences, 840), sentences[1]);
+    expect(rewindTarget(sentences, 500), sentences.first);
+    expect(rewindTarget(sentences, 100), sentences.first);
+    expect(
+        rewindTarget(sentences, 801, pausedAfter: sentences[1]), sentences[1]);
+    expect(rewindTarget([], 100), isNull);
+  });
   test('unpunctuated transcripts use line boundaries', () {
     final sentences = groupSentences([
       (text: 'hello', line: 0, start: 0, end: 80),
@@ -49,6 +63,25 @@ void main() {
         theme.toJson());
     expect(
         ReadingTheme.parse({...theme.toJson(), 'background': 'red'}), isNull);
+  });
+
+  test('book context uses the selected occurrence and preserves emphasis', () {
+    expect(
+        notebookSentence(
+            ['Old ending. This is', 'very very good. Next.'], 1, 2),
+        'This is very very good.');
+    expect(notebookSentence(['Go away. Go home.'], 0, 2), 'Go home.');
+    expect(notebookSentence(['Dr. Bell', 'sang.'], 0, 1), 'Dr. Bell sang.');
+  });
+  test('old repeated cue text stays intact behind the cleaned excerpt', () {
+    const raw =
+        'to everybody. Feel that you are Feel that you are getting rich, and that in so doing, and that in so doing, you you are making others rich, are making others rich, and conferring and conferring benefits on all.';
+    final saved = VocabularyEntry.fromJson(
+        {'word': 'conferring', 'sentence': raw, 'source': 'Chapter 4'});
+    expect(saved.excerpt,
+        'Feel that you are getting rich, and that in so doing, you are making others rich, and conferring benefits on all.');
+    expect(saved.toJson()['sentence'], raw);
+    expect(legacyExcerpt('Very, very good.', 'good'), 'Very, very good.');
   });
 
   const entry = VocabularyEntry(
@@ -127,13 +160,36 @@ void main() {
     });
   }
 
+  testWidgets('add an example, search and save it offline', (t) async {
+    List<VocabularyEntry>? result;
+    await open(t, (context) async {
+      result = await editNotebook(context, [entry]);
+    });
+    await t.tap(find.text('Add example'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextFormField), 'A bird flew away.');
+    await t.tap(find.text('Apply'));
+    await t.pumpAndSettle();
+    await t.enterText(find.byType(TextField), 'flew');
+    await t.pumpAndSettle();
+    expect(find.text('Example'), findsOneWidget);
+    await t.tap(find.text('Save'));
+    await t.pumpAndSettle();
+    expect(VocabularyEntry.fromJson(result!.single.toJson()).example,
+        'A bird flew away.');
+    expect(entry.example, isNull);
+  });
   testWidgets('save dictionary entry with IPA', (t) async {
     Definition? saved;
     await t.pumpWidget(MaterialApp(
         home: DefinitionDialog(
             word: 'bird',
-            lookup: (_) async =>
-                (meaning: entry.meaning!, ipa: entry.ipa, part: 'noun'),
+            lookup: (_) async => (
+                  meaning: entry.meaning!,
+                  example: null,
+                  ipa: entry.ipa,
+                  part: 'noun'
+                ),
             onSave: (e) => saved = e)));
     await t.pumpAndSettle();
     await t.tap(find.text('Save to notebook'));

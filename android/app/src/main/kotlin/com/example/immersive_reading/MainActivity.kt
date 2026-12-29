@@ -10,8 +10,82 @@ import io.flutter.plugin.common.MethodChannel
 class MainActivity : FlutterActivity() {
     private val screenAwakeChannel = "immersive_reading/screen_awake"
 
+    private var dictation: NoteDictation? = null
+
+    override fun onRequestPermissionsResult(requestCode: Int, permissions: Array<out String>, results: IntArray) {
+        if (requestCode == NoteDictation.REQUEST_MIC) {
+            dictation?.permission(results.firstOrNull() == android.content.pm.PackageManager.PERMISSION_GRANTED)
+        } else {
+            super.onRequestPermissionsResult(requestCode, permissions, results)
+        }
+    }
+
+    override fun onStop() {
+        dictation?.cancel()
+        super.onStop()
+    }
+
+    private lateinit var playback: MethodChannel
+
+    override fun cleanUpFlutterEngine(flutterEngine: FlutterEngine) {
+        dictation?.dispose()
+        dictation = null
+        playback.setMethodCallHandler(null)
+        PlaybackService.detach(this, playback)
+        super.cleanUpFlutterEngine(flutterEngine)
+    }
+
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
         super.configureFlutterEngine(flutterEngine)
+        val messenger = flutterEngine.dartExecutor.binaryMessenger
+        MethodChannel(messenger, "immersive_reading/note_export", io.flutter.plugin.common.StandardMethodCodec.INSTANCE,
+            messenger.makeBackgroundTaskQueue()).setMethodCallHandler { call, result ->
+            if (call.method != "write") {
+                result.notImplemented()
+                return@setMethodCallHandler
+            }
+            try {
+                val tree = Uri.parse(call.argument<String>("destination")!!)
+                val folder = call.argument<String>("folder")!!
+                require(folder.isNotBlank() && '/' !in folder && folder != "." && folder != "..")
+                val root = DocumentsContract.buildDocumentUriUsingTree(tree, DocumentsContract.getTreeDocumentId(tree))
+                fun child(parent: Uri, name: String, mime: String): Pair<Uri, Boolean> {
+                    val children = DocumentsContract.buildChildDocumentsUriUsingTree(tree, DocumentsContract.getDocumentId(parent))
+                    val columns = arrayOf(DocumentsContract.Document.COLUMN_DOCUMENT_ID, DocumentsContract.Document.COLUMN_DISPLAY_NAME)
+                    val cursor = contentResolver.query(children, columns, null, null, null) ?: error("Cannot list folder")
+                    cursor.use {
+                        while (it.moveToNext()) {
+                            if (it.getString(1) == name) return DocumentsContract.buildDocumentUriUsingTree(tree,it.getString(0)) to true
+                        }
+                    }
+                    val uri = DocumentsContract.createDocument(contentResolver,parent,mime,name) ?: error("Cannot create document")
+                    return uri to false
+                }
+                val dir = child(root,folder,DocumentsContract.Document.MIME_TYPE_DIR).first
+                val (uri, exists) = child(dir,"Notes.md","text/markdown")
+                if (exists) {
+                    val marker = contentResolver.openInputStream(uri)?.bufferedReader()?.use { it.readLine() }
+                    require(marker == "<!-- Immersive Reading export -->") { "Existing file belongs to another application" }
+                }
+                val stream = contentResolver.openOutputStream(uri,"wt") ?: error("Cannot write export")
+                stream.use { it.write(call.argument<String>("body")!!.toByteArray(Charsets.UTF_8)) }
+                result.success(null)
+            } catch (e: Exception) { result.error("EXPORT", e.localizedMessage, null) }
+        }
+        dictation = NoteDictation(this, flutterEngine.dartExecutor.binaryMessenger)
+        playback = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "immersive_reading/playback")
+        playback.setMethodCallHandler { call, result ->
+            try {
+                when (call.method) {
+                    "update" -> PlaybackService.update(this, playback, call)
+                    "clear" -> PlaybackService.detach(this, playback)
+                    else -> return@setMethodCallHandler result.notImplemented()
+                }
+                result.success(null)
+            } catch (error: RuntimeException) {
+                result.error("PLAYBACK_SERVICE", error.message, null)
+            }
+        }
         MethodChannel(flutterEngine.dartExecutor.binaryMessenger, screenAwakeChannel)
             .setMethodCallHandler { call, result ->
                 if (call.method != "setScreenAwake") {

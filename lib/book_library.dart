@@ -82,7 +82,7 @@ List<BookChapter> pairBookFiles(List<BookFileEntry> files) {
     }
   }
 
-  media.sort((a, b) => _naturalCompare(_stem(a.name), _stem(b.name)));
+  media.sort((a, b) => naturalCompare(_stem(a.name), _stem(b.name)));
   return media.map((mediaFile) {
     final stem = _stem(mediaFile.name);
     final exact = exactTranscripts[_normalize(stem)] ?? const <BookFileEntry>[];
@@ -118,7 +118,7 @@ String _normalizedTranscriptStem(String value) {
   return normalized.replaceFirst(RegExp(r'[_ -](color|transcript)$'), '');
 }
 
-int _naturalCompare(String a, String b) {
+int naturalCompare(String a, String b) {
   final chunksA = RegExp(r'\d+|\D+').allMatches(a.toLowerCase()).toList();
   final chunksB = RegExp(r'\d+|\D+').allMatches(b.toLowerCase()).toList();
   final count =

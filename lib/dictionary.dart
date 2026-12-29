@@ -8,7 +8,12 @@ String dictionaryWord(String text) => text
     .replaceAll(RegExp(r'^[^\p{L}]+|[^\p{L}]+$', unicode: true), '')
     .toLowerCase();
 
-typedef Definition = ({String meaning, String? ipa, String? part});
+typedef Definition = ({
+  String meaning,
+  String? ipa,
+  String? part,
+  String? example
+});
 
 Definition parseDefinition(Object? data) {
   String? text(Object? value) =>
@@ -22,17 +27,23 @@ Definition parseDefinition(Object? data) {
       ipa ??= text(sound['text']);
     }
     for (final sense in items(entry['meanings'])) {
-      String? meaning;
+      String? meaning, example;
       for (final item in items(sense['definitions'])) {
         final candidate = text(item['definition']);
         if (candidate == null) continue;
         if (meaning == null || candidate.length < meaning.length) {
           meaning = candidate;
+          example = text(item['example']);
         }
         if (meaning.length <= 160) break;
       }
       if (meaning != null) {
-        return (meaning: meaning, ipa: ipa, part: text(sense['partOfSpeech']));
+        return (
+          meaning: meaning,
+          example: example,
+          ipa: ipa,
+          part: text(sense['partOfSpeech'])
+        );
       }
     }
   }
@@ -110,6 +121,11 @@ class _DefinitionDialogState extends State<DefinitionDialog> {
                     Text(entry.part!,
                         style: const TextStyle(fontStyle: FontStyle.italic)),
                   SelectableText(entry.meaning),
+                  if (entry.example != null) ...[
+                    const SizedBox(height: 12),
+                    SelectableText(entry.example!,
+                        style: const TextStyle(fontStyle: FontStyle.italic)),
+                  ],
                   const SizedBox(height: 16),
                   Text('Free Dictionary API · Wiktionary',
                       style: Theme.of(context).textTheme.bodySmall),

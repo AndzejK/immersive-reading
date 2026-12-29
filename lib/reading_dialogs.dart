@@ -1,5 +1,6 @@
 import 'package:flutter/material.dart';
 import 'reading_tools.dart';
+import 'dictionary.dart' show dictionaryWord;
 
 Future<int?> chooseSleepTimer(BuildContext context, Duration? remaining) {
   return showDialog<int>(
@@ -48,17 +49,74 @@ Future<void> showStatistics(BuildContext context, ReadingJournal journal) {
               ]));
 }
 
+Future<String?> _editExample(BuildContext context, VocabularyEntry item) {
+  var draft = item.example ?? '';
+  return showDialog<String>(
+    context: context,
+    builder: (context) => AlertDialog(
+      scrollable: true,
+      title: Text('Example for “${item.word}”'),
+      content: TextFormField(
+        initialValue: draft,
+        autofocus: true,
+        minLines: 2,
+        maxLines: 5,
+        decoration:
+            const InputDecoration(hintText: 'Use the word in a short sentence'),
+        onChanged: (value) => draft = value,
+      ),
+      actions: [
+        TextButton(
+            onPressed: () => Navigator.pop(context),
+            child: const Text('Cancel')),
+        FilledButton(
+            onPressed: () => Navigator.pop(context, draft.trim()),
+            child: const Text('Apply')),
+      ],
+    ),
+  );
+}
+
+Widget _passage(
+    BuildContext context, String label, String sentence, String word) {
+  final matches = RegExp(r'[\p{L}’\x27-]+', unicode: true).allMatches(sentence);
+  final spans = <TextSpan>[];
+  int start = 0;
+  for (final match in matches) {
+    if (dictionaryWord(match[0]!) != word) continue;
+    spans.add(TextSpan(text: sentence.substring(start, match.start)));
+    spans.add(TextSpan(
+        text: match[0],
+        style: TextStyle(
+            color: Theme.of(context).colorScheme.primary,
+            fontWeight: FontWeight.bold)));
+    start = match.end;
+  }
+  spans.add(TextSpan(text: sentence.substring(start)));
+  return Padding(
+      padding: const EdgeInsets.only(top: 14),
+      child: Column(crossAxisAlignment: CrossAxisAlignment.start, children: [
+        Text(label, style: Theme.of(context).textTheme.labelLarge),
+        const SizedBox(height: 4),
+        Text.rich(TextSpan(children: spans),
+            style: const TextStyle(height: 1.45)),
+      ]));
+}
+
 Future<List<VocabularyEntry>?> editNotebook(
     BuildContext context, List<VocabularyEntry> entries) {
   final draft = [...entries];
   var query = '';
+  var edited = false;
   return showDialog<List<VocabularyEntry>>(
       context: context,
       builder: (context) => StatefulBuilder(builder: (context, update) {
             final results = draft
                 .where((e) =>
                     e.word.contains(query) ||
-                    e.sentence.toLowerCase().contains(query))
+                    e.sentence.toLowerCase().contains(query) ||
+                    (e.legacy && e.excerpt.toLowerCase().contains(query)) ||
+                    (e.example?.toLowerCase().contains(query) ?? false))
                 .toList();
             return AlertDialog(
                 title: const Text('Vocabulary notebook'),
@@ -89,6 +147,7 @@ Future<List<VocabularyEntry>?> editNotebook(
                                       const Divider(),
                                   itemBuilder: (context, index) {
                                     final item = results[index];
+                                    final excerpt = item.excerpt;
                                     return Column(
                                         crossAxisAlignment:
                                             CrossAxisAlignment.start,
@@ -113,14 +172,49 @@ Future<List<VocabularyEntry>?> editNotebook(
                                                 .join(' · ')),
                                           if (item.meaning != null)
                                             Text(item.meaning!),
-                                          const SizedBox(height: 8),
-                                          Text(item.sentence,
-                                              style: const TextStyle(
-                                                  fontStyle: FontStyle.italic)),
+                                          _passage(context, 'From the book',
+                                              excerpt, item.word),
+                                          if (excerpt != item.sentence)
+                                            ExpansionTile(
+                                                key: ObjectKey(item),
+                                                tilePadding: EdgeInsets.zero,
+                                                title: const Text(
+                                                    'Original saved text'),
+                                                children: [
+                                                  Text(item.sentence)
+                                                ]),
+                                          const SizedBox(height: 4),
                                           Text(item.source,
                                               style: Theme.of(context)
                                                   .textTheme
                                                   .bodySmall),
+                                          if (item.example != null)
+                                            _passage(context, 'Example',
+                                                item.example!, item.word),
+                                          TextButton.icon(
+                                              onPressed: () async {
+                                                final value =
+                                                    await _editExample(
+                                                        context, item);
+                                                if (value == null ||
+                                                    !context.mounted) {
+                                                  return;
+                                                }
+                                                update(() {
+                                                  draft[draft.indexOf(item)] =
+                                                      item.withExample(
+                                                          value.isEmpty
+                                                              ? null
+                                                              : value);
+                                                  edited = true;
+                                                });
+                                              },
+                                              icon: const Icon(
+                                                  Icons.edit_outlined,
+                                                  size: 16),
+                                              label: Text(item.example == null
+                                                  ? 'Add example'
+                                                  : 'Edit example')),
                                           if (item.meaning != null)
                                             Text(
                                                 'Free Dictionary API · Wiktionary',
@@ -134,7 +228,7 @@ Future<List<VocabularyEntry>?> editNotebook(
                   TextButton(
                       onPressed: () => Navigator.pop(context),
                       child: const Text('Close')),
-                  if (draft.length != entries.length)
+                  if (edited || draft.length != entries.length)
                     FilledButton(
                         onPressed: () => Navigator.pop(context, draft),
                         child: const Text('Save')),

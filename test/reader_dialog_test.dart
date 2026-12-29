@@ -288,6 +288,130 @@ void main() {
     expect(find.byKey(word).hitTestable(), findsOneWidget);
   });
 
+  testWidgets(
+      'page follow eases up before the last wrapped row without restarting',
+      (tester) async {
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    final lines = [TranscriptLine(index: 0, text: 'wrapped')];
+    final row = GlobalObjectKey(lines.first);
+    final keys = List.generate(12, (_) => GlobalKey());
+    await tester.pumpWidget(MaterialApp(
+        home: Center(
+            child: SizedBox(
+                height: 200,
+                child: ListView(
+                    controller: controller,
+                    padding: EdgeInsets.zero,
+                    children: [
+                      Column(key: row, children: [
+                        for (final key in keys)
+                          SizedBox(key: key, height: 50, width: 80)
+                      ])
+                    ])))));
+    final duration = transcriptFollowDuration(1, pageByPage: true);
+    Future<bool> follow(int i) =>
+        revealTranscriptWord(controller, lines, 0, row,
+            spokenWordKey: keys[i],
+            pageByPage: true,
+            duration: duration,
+            alignment: 0.08);
+    Future<void> settle(int i) async {
+      final result = follow(i);
+      await tester.pumpAndSettle();
+      expect(await result, isTrue);
+    }
+
+    await settle(1);
+    expect(controller.offset, 0);
+    // Four rows fit. Start on row three, while row four still fits.
+    final turn = follow(2);
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(duration ~/ 8);
+    final early = controller.offset;
+    expect(early, greaterThan(0));
+    final viewport = tester.getRect(find.byType(ListView));
+    void checkVisible(int i) {
+      final word = tester.getRect(find.byKey(keys[i]));
+      expect(word.top, greaterThanOrEqualTo(viewport.top));
+      expect(word.bottom, lessThanOrEqualTo(viewport.bottom));
+    }
+
+    checkVisible(2);
+    final sameRow = follow(2);
+    await tester.pump();
+    expect(await sameRow, isTrue);
+    await tester.pump(duration * 3 ~/ 8);
+    final middle = controller.offset;
+    expect(middle, greaterThan(early));
+    checkVisible(2);
+    checkVisible(3);
+    await tester.pump(duration ~/ 2);
+    await tester.pumpAndSettle();
+    expect(await turn, isTrue);
+    final page = controller.offset;
+    checkVisible(2);
+    expect(page, inInclusiveRange(60, 90));
+    expect(early, lessThan(page / 8));
+    expect(middle, closeTo(page / 2, 1));
+    await settle(3);
+    expect(controller.offset, page);
+    await settle(11);
+    expect(controller.offset, controller.position.maxScrollExtent);
+    await settle(0);
+    expect(controller.offset, 0);
+  });
+
+  testWidgets(
+      'page follow handles line-only cues and a drag interrupts the turn',
+      (tester) async {
+    final lines =
+        List.generate(12, (i) => TranscriptLine(index: i, text: 'line $i'));
+    final controller = ScrollController();
+    addTearDown(controller.dispose);
+    await tester.pumpWidget(MaterialApp(
+        home: Center(
+            child: SizedBox(
+                height: 300,
+                child: ListView(
+                    controller: controller,
+                    padding: EdgeInsets.zero,
+                    children: [
+                      for (final line in lines)
+                        SizedBox(
+                            key: GlobalObjectKey(line),
+                            height: 50,
+                            child: Text(line.text))
+                    ])))));
+    var following = true;
+    final turn = revealTranscriptWord(
+        controller, lines, 4, GlobalObjectKey(lines[4]),
+        pageByPage: true,
+        isCurrent: () => following,
+        duration: transcriptFollowDuration(1, pageByPage: true));
+    await tester.pump();
+    await tester.pump();
+    await tester.pump(const Duration(milliseconds: 300));
+    expect(controller.offset, greaterThan(0));
+    following = false;
+    await tester.drag(find.byType(ListView), const Offset(0, 100));
+    await tester.pumpAndSettle();
+    expect(await turn, isFalse);
+    expect(controller.offset, 0);
+  });
+
+  test('page turns adapt to speed and near-top timing stays unchanged', () {
+    expect(transcriptFollowDuration(1, pageByPage: true),
+        const Duration(milliseconds: 800));
+    expect(transcriptFollowDuration(2, pageByPage: true),
+        const Duration(milliseconds: 500));
+    expect(transcriptFollowDuration(1, pageByPage: false),
+        const Duration(milliseconds: 220));
+    expect(transcriptFollowDuration(2, pageByPage: false),
+        const Duration(milliseconds: 110));
+  });
+
   test('ten second skips reverse in media time and clamp at both ends', () {
     const duration = Duration(seconds: 70);
     const start = Duration(milliseconds: 45123);
@@ -377,14 +501,32 @@ void main() {
       expect(preview, 130);
       expect(find.text('Preview 130'), findsOneWidget);
       await choose(tester, 'Playback');
+      await choose(tester, 'Play immediately');
       await choose(tester, 'Play in background');
       await choose(tester, 'Save settings');
       expect(result!.offset, 130);
+      expect(result!.playAfterJump, isTrue);
       expect(result!.backgroundPlayback, isTrue);
       expect(result!.appearance.matchSizes, isTrue);
       expect(result!.appearance.justify, isTrue);
       expect(result!.appearance.hideSpoken, isTrue);
       expect(result!.appearance.keepRead, isTrue);
+    });
+
+    testWidgets(
+        'page mode keeps the normal size preference and resets with Text',
+        (tester) async {
+      await launch(tester);
+      await choose(tester, 'Page by page');
+      expect(find.text('Line sizes'), findsNothing);
+      await choose(tester, 'Save settings');
+      expect(result!.pageByPage, isTrue);
+      expect(result!.appearance.matchSizes, isFalse);
+      await launch(tester);
+      await choose(tester, 'Page by page');
+      await choose(tester, 'Reset text defaults');
+      await choose(tester, 'Save settings');
+      expect(result!.pageByPage, isFalse);
     });
 
     testWidgets('reset only affects the selected section', (tester) async {
@@ -400,6 +542,7 @@ void main() {
       await choose(tester, 'Save settings');
       expect(result!.appearance.hideSpoken, isFalse);
       expect(result!.appearance.justify, isTrue);
+      expect(result!.playAfterJump, isFalse);
       expect(result!.language, 'auto');
     });
 

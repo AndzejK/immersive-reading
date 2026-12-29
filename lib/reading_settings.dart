@@ -8,6 +8,8 @@ class ReadingSettings {
     this.themes = const {},
     this.offset = 0,
     this.backgroundPlayback = false,
+    this.playAfterJump = false,
+    this.pageByPage = false,
     this.model = 'small',
     this.language = 'en',
     this.maxWordsPerLine = 6,
@@ -16,6 +18,8 @@ class ReadingSettings {
   final Map<String, ReadingTheme> themes;
   final int offset;
   final bool backgroundPlayback;
+  final bool playAfterJump;
+  final bool pageByPage;
   final String model, language;
   final int maxWordsPerLine;
 }
@@ -44,6 +48,8 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
   late final themes = Map.of(widget.initial.themes);
   late int offset = widget.initial.offset;
   late bool backgroundPlayback = widget.initial.backgroundPlayback;
+  late bool playAfterJump = widget.initial.playAfterJump;
+  late bool pageByPage = widget.initial.pageByPage;
   late String model = widget.initial.model;
   late String language = widget.initial.language;
   late int maxWordsPerLine = widget.initial.maxWordsPerLine;
@@ -58,6 +64,8 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
           themes: themes,
           offset: offset,
           backgroundPlayback: backgroundPlayback,
+          playAfterJump: playAfterJump,
+          pageByPage: pageByPage,
           model: model,
           language: language,
           maxWordsPerLine: maxWordsPerLine));
@@ -73,6 +81,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
     setState(() {
       switch (section) {
         case _Section.text:
+          pageByPage = defaults.pageByPage;
           look = look.copyWith(
               size: standard.size,
               matchSizes: standard.matchSizes,
@@ -89,6 +98,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
           offset = defaults.offset;
         case _Section.playback:
           backgroundPlayback = defaults.backgroundPlayback;
+          playAfterJump = defaults.playAfterJump;
         case _Section.transcription:
           model = defaults.model;
           language = defaults.language;
@@ -240,12 +250,19 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
             value: look.size,
             label: look.size.round().toString(),
             onChanged: (v) => setState(() => look = look.copyWith(size: v))),
-        choice(
-            'Line sizes',
-            'All equal',
-            'Larger current line',
-            !look.matchSizes,
-            (v) => setState(() => look = look.copyWith(matchSizes: !v))),
+        choice('Auto-scroll', 'Keep near top', 'Page by page', pageByPage,
+            (value) => setState(() => pageByPage = value)),
+        if (pageByPage)
+          Text(
+              'Lines stay the same size. Text glides up as the highlight nears the bottom.',
+              style: Theme.of(context).textTheme.bodySmall)
+        else
+          choice(
+              'Line sizes',
+              'All equal',
+              'Larger current line',
+              !look.matchSizes,
+              (v) => setState(() => look = look.copyWith(matchSizes: !v))),
         choice('Alignment', 'Left aligned', 'Justified', look.justify,
             (v) => setState(() => look = look.copyWith(justify: v))),
         const SizedBox(height: 8),
@@ -296,11 +313,19 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
       ];
 
   List<Widget> playbackOptions() => [
+        choice(
+            'After a word or sentence jump',
+            'Stay paused',
+            'Play immediately',
+            playAfterJump,
+            (value) => setState(() => playAfterJump = value)),
         SwitchListTile(
             contentPadding: EdgeInsets.zero,
             title: const Text('Play in background'),
             subtitle: Text(backgroundPlayback
-                ? 'Audio continues when you leave the app.'
+                ? (Platform.isAndroid
+                    ? 'Control audio from notifications and the lock screen while listening.'
+                    : 'Audio continues when you leave the app.')
                 : 'Audio pauses when you leave and resumes when you return.'),
             value: backgroundPlayback,
             onChanged: (v) => setState(() => backgroundPlayback = v)),
@@ -367,6 +392,18 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
           leading: const Icon(Icons.color_lens_outlined),
           title: const Text('Customize colors'),
           children: [
+            TextButton(
+              onPressed: () {
+                const violet = ReadingTheme.standard;
+                setState(() => look = look.copyWith(
+                    background: violet.background,
+                    previous: violet.previous,
+                    current: violet.current,
+                    future: violet.future,
+                    highlight: violet.highlight));
+              },
+              child: const Text('Use Violet palette'),
+            ),
             colorRow('background-color', 'Background', look.background,
                 (v) => look.copyWith(background: v)),
             if (!look.keepRead)
@@ -401,7 +438,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
     final active = _colorFromHex(look.current);
     final read = look.hideSpoken ? active : _colorFromHex(look.highlight);
     final size = look.size;
-    final other = size * (look.matchSizes ? 1 : 25 / 31);
+    final other = size * (pageByPage || look.matchSizes ? 1 : 25 / 31);
     return Container(
         width: double.infinity,
         padding: const EdgeInsets.symmetric(horizontal: 14, vertical: 10),
@@ -415,7 +452,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                   fontSize: other,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: pageByPage ? FontWeight.w700 : FontWeight.w600,
                   color: _colorFromHex(
                       look.keepRead ? look.highlight : look.previous))),
           Text.rich(
@@ -426,7 +463,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
                     style: TextStyle(
                         color: read,
                         backgroundColor:
-                            look.hideSpoken ? null : const Color(0x55290000))),
+                            look.hideSpoken ? null : const Color(0x33645CBB))),
                 const TextSpan(text: ' along the river.'),
               ]),
               maxLines: 2,
@@ -439,7 +476,7 @@ class _ReadingSettingsDialogState extends State<ReadingSettingsDialog> {
               overflow: TextOverflow.ellipsis,
               style: TextStyle(
                   fontSize: other,
-                  fontWeight: FontWeight.w600,
+                  fontWeight: pageByPage ? FontWeight.w700 : FontWeight.w600,
                   color: _colorFromHex(look.future))),
         ]));
   }

@@ -28,5 +28,9 @@
 	<string>MainMenu</string>
 	<key>NSPrincipalClass</key>
 	<string>NSApplication</string>
+	<key>NSMicrophoneUsageDescription</key>
+	<string>Use the microphone to dictate a reading note when you tap the mic.</string>
+	<key>NSSpeechRecognitionUsageDescription</key>
+	<string>Convert your speech to editable note text on this Mac.</string>
 </dict>
 </plist>
